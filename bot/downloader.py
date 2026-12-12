@@ -47,6 +47,7 @@ except ImportError:
     YoutubeDL = None
 
 from bot.wzml_direct import DirectDownloadLinkException, direct_link_generator
+from cinevood_extractor import extract_cinevood_links
 from hdhub4u_extractor import bypass_hdhub4u_url, extract_hdhub4u_candidate_urls, extract_hdhub4u_links
 from nexdrive_bypasser import bypass_nexdrive_url, extract_candidate_download_urls
 from vegamovie import extract_download_links
@@ -58,7 +59,7 @@ ARCHIVE_EXTENSIONS = {".zip", ".rar", ".7z"}
 ALLOWED_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | ARCHIVE_EXTENSIONS
 
 _TRACKERS_CACHE: str | None = None
-_NEXDRIVE_DOMAINS = ("nexdrive.", "vcloud.", "hubcloud.", "fastdl.")
+_NEXDRIVE_DOMAINS = ("nexdrive.", "mobilejsr.", "vcloud.", "hubcloud.", "fastdl.")
 
 
 @dataclass
@@ -281,6 +282,15 @@ def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, st
                 return resolve_download_candidates(picked["url"], _depth=_depth + 1)
         except Exception as exc:
             logger.warning("Failed extracting HDHub4u post %s: %s", target, exc)
+
+    if "cinevood" in low:
+        try:
+            _, links = extract_cinevood_links(target)
+            picked = pick_best_vegamovies_link(links)
+            if picked and picked.get("url"):
+                return resolve_download_candidates(picked["url"], _depth=_depth + 1)
+        except Exception as exc:
+            logger.warning("Failed extracting CineVood post %s: %s", target, exc)
 
     # Handle HDHub4u intermediate/hoster links (HubCDN, HubDrive, GreenMotors, HBLinks, HubCloud /drive/ or hubcloud.php)
     if any(dom in low for dom in ("hubcdn.", "hubdrive.", "greenmotors.", "gadgetsweb.", "hblinks.", "cryptoinsights.", "gamerxyt.")) or (
