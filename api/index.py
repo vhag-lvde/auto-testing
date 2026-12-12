@@ -447,15 +447,16 @@ def get_cinevood(
 
 @app.get("/cinevood/bypass")
 def bypass_cinevood_endpoint(
-    url: str = Query(..., description="MobileJSR, NexDrive, FastDL, V-Cloud, or HubCloud URL"),
+    url: str = Query(..., description="CineVood post URL or MobileJSR, MCloud, NexDrive, FastDL, V-Cloud, HubCloud URL"),
+    quality: str | None = Query(default=None, description="Optional quality filter (e.g. 480p, 720p, 1080p) when passing a CineVood post URL"),
 ):
     """
-    Bypasses CineVood hoster/redirector links to extract direct download URLs.
+    Bypasses CineVood post URLs or hoster/redirector links to extract direct download URLs.
     """
     if not url or not url.strip():
         raise HTTPException(status_code=400, detail="Missing 'url' query parameter.")
 
-    return bypass_cinevood_url(url.strip())
+    return bypass_cinevood_url(url.strip(), quality=quality)
 
 
 @app.get("/1tamilmv")
@@ -584,12 +585,12 @@ def bypass_link(url: str = Query(..., description="NexDrive, V-Cloud, FastDL, or
             "direct_download_url": direct
         }
 
-    # Case 3: Direct V-Cloud URL
-    elif "vcloud." in target:
+    # Case 3: Direct V-Cloud / M-Cloud URL
+    elif "vcloud." in low_target or "mcloud." in low_target:
         item = extract_from_vcloud_fast(target)
         return {
-            "status": "success",
-            "type": "vcloud",
+            "status": "success" if (item.get("google_direct_url") or item.get("fsl_url") or item.get("pixeldrain_url") or item.get("hubcloud_url")) else "not_found",
+            "type": "mcloud" if "mcloud." in low_target else "vcloud",
             "title": item.get("file_title"),
             "size": item.get("file_size"),
             "vcloud_url": target,
