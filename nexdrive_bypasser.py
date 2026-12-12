@@ -134,7 +134,16 @@ def resolve_fastdl_embed(embed_url: str, referer: str = "https://nexdrive.beer/"
                 m2 = re.search(r'https?://video-downloads\.googleusercontent\.com/[^\s"\'<>]+', reurl)
                 if m2:
                     direct = m2.group(0)
-            return direct
+            if direct:
+                return direct
+
+        # Direct googleusercontent link or /dl.php?link= redirect (e.g. fastdl.rest)
+        m_g = re.search(r'https?://video-downloads\.googleusercontent\.com/[^\s"\'<>]+', html_text)
+        if m_g:
+            return m_g.group(0)
+        m_dl = re.search(r'/dl\.php\?link=([^"\'\s<>]+)', html_text)
+        if m_dl:
+            return m_dl.group(1)
     except Exception:
         pass
     return None
