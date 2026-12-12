@@ -60,6 +60,13 @@ def _get_cffi_session(custom_dns: bool = False):
 
 def _http_get_text(url: str, referer: str | None = None, timeout: int = 12) -> str:
     headers = {"Referer": referer} if referer else {}
+    try:
+        resp = _STD_SESSION.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        if resp.status_code < 400:
+            return resp.text
+    except Exception:
+        pass
+
     for custom_dns in (False, True):
         cffi = _get_cffi_session(custom_dns=custom_dns)
         if cffi is not None:
@@ -69,6 +76,8 @@ def _http_get_text(url: str, referer: str | None = None, timeout: int = 12) -> s
                 return resp.text
             except Exception:
                 pass
+            finally:
+                cffi.close()
 
     resp = _STD_SESSION.get(url, headers=headers, timeout=timeout, allow_redirects=True)
     resp.raise_for_status()
@@ -78,7 +87,15 @@ def _http_get_text(url: str, referer: str | None = None, timeout: int = 12) -> s
 def fast_head_location(url: str, referer: str | None = None, timeout: int = 6) -> str | None:
     headers = {"Referer": referer} if referer else {}
 
-    cffi = _get_cffi_session()
+    try:
+        r = _STD_SESSION.head(url, headers=headers, allow_redirects=False, timeout=timeout)
+        loc = r.headers.get("Location")
+        if loc:
+            return loc
+    except Exception:
+        pass
+
+    cffi = _get_cffi_session(custom_dns=False)
     if cffi is not None:
         try:
             r = cffi.head(url, headers=headers, allow_redirects=False, timeout=timeout)
@@ -87,14 +104,8 @@ def fast_head_location(url: str, referer: str | None = None, timeout: int = 6) -
                 return loc
         except Exception:
             pass
-
-    try:
-        r = _STD_SESSION.head(url, headers=headers, allow_redirects=False, timeout=timeout)
-        loc = r.headers.get("Location")
-        if loc:
-            return loc
-    except Exception:
-        pass
+        finally:
+            cffi.close()
     return None
 
 
@@ -142,34 +153,56 @@ def extract_from_vcloud_fast(vcloud_url: str, referer: str = "https://nexdrive.b
         "file_size": None,
     }
 
-    sess = _get_cffi_session() or _STD_SESSION
+    html_vc = None
+    html_tok = None
+    std_sess = _stdlib_requests.Session()
+    std_sess.headers.update(_STD_SESSION.headers)
     try:
-        r_vc = sess.get(vcloud_url, headers={"Referer": referer}, timeout=10, allow_redirects=True)
-        r_vc.raise_for_status()
-        html_vc = r_vc.text
+        r_vc = std_sess.get(vcloud_url, headers={"Referer": referer}, timeout=10, allow_redirects=True)
+        if r_vc.status_code < 400:
+            html_vc = r_vc.text
     except Exception:
-        return data
+        html_vc = None
 
-    m_title = re.search(r"<title>([^<]+)</title>", html_vc)
-    if m_title:
-        data["file_title"] = html.unescape(m_title.group(1).strip())
-
-    m_atob = re.search(r"atob\(atob\(['\"]([A-Za-z0-9+/=]+)['\"]\)\)", html_vc)
-    if not m_atob:
-        return data
-
+    cffi_sess = None
     try:
-        decoded_1 = base64.b64decode(m_atob.group(1)).decode("utf-8")
-        data["token_url"] = base64.b64decode(decoded_1).decode("utf-8")
-    except Exception:
-        return data
+        if not html_vc:
+            cffi_sess = _get_cffi_session(custom_dns=False)
+            if cffi_sess is None:
+                std_sess.close()
+                return data
+            try:
+                r_vc = cffi_sess.get(vcloud_url, headers={"Referer": referer}, timeout=10, allow_redirects=True)
+                r_vc.raise_for_status()
+                html_vc = r_vc.text
+            except Exception:
+                return data
 
-    try:
-        r_tok = sess.get(data["token_url"], headers={"Referer": vcloud_url}, timeout=10, allow_redirects=True)
-        r_tok.raise_for_status()
-        html_tok = r_tok.text
-    except Exception:
-        return data
+        m_title = re.search(r"<title>([^<]+)</title>", html_vc)
+        if m_title:
+            data["file_title"] = html.unescape(m_title.group(1).strip())
+
+        m_atob = re.search(r"atob\(atob\(['\"]([A-Za-z0-9+/=]+)['\"]\)\)", html_vc)
+        if not m_atob:
+            return data
+
+        try:
+            decoded_1 = base64.b64decode(m_atob.group(1)).decode("utf-8")
+            data["token_url"] = base64.b64decode(decoded_1).decode("utf-8")
+        except Exception:
+            return data
+
+        active_sess = cffi_sess if cffi_sess is not None else std_sess
+        try:
+            r_tok = active_sess.get(data["token_url"], headers={"Referer": vcloud_url}, timeout=10, allow_redirects=True)
+            r_tok.raise_for_status()
+            html_tok = r_tok.text
+        except Exception:
+            return data
+    finally:
+        std_sess.close()
+        if cffi_sess is not None:
+            cffi_sess.close()
 
     m_sz = re.search(r'id=["\']size["\']>([^<]+)<', html_tok)
     if m_sz:
