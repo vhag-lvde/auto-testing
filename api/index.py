@@ -319,8 +319,6 @@ def bypass_hdhub4u_endpoint(
 
     res = bypass_hdhub4u_url(url.strip())
     res["candidate_urls"] = extract_hdhub4u_candidate_urls(res)
-    if res.get("status") == "error":
-        raise HTTPException(status_code=502, detail=res.get("error") or "HDHub4u bypass failed.")
     return res
 
 
