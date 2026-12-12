@@ -39,10 +39,10 @@ _ORIGIN_CACHE: dict[str, tuple[str, float]] = {}
 _ORIGIN_TTL_SECONDS = 900
 
 
-def _create_session():
+def _create_session(custom_dns: bool = False):
     if _cffi_requests is not None:
         session = _cffi_requests.Session(impersonate="chrome")
-        if CurlOpt is not None:
+        if custom_dns and CurlOpt is not None:
             try:
                 session.curl.setopt(CurlOpt.IPRESOLVE, 1)
                 session.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
@@ -63,16 +63,16 @@ def _resolve_origin(base_url: str | None = None) -> str:
     if cached and (now - cached[1]) < _ORIGIN_TTL_SECONDS:
         return cached[0]
 
-    session = _create_session()
-    try:
-        resp = session.get(f"{target}/?s=test", timeout=15, allow_redirects=True)
-        parsed = urlparse(str(resp.url))
-        if parsed.scheme and parsed.netloc:
-            origin = f"{parsed.scheme}://{parsed.netloc}"
-            _ORIGIN_CACHE[target] = (origin, now)
-            return origin
-    except Exception:
-        pass
+    for sess in (_create_session(custom_dns=False), _stdlib_requests.Session(), _create_session(custom_dns=True)):
+        try:
+            resp = sess.get(f"{target}/?s=test", timeout=15, allow_redirects=True)
+            parsed = urlparse(str(resp.url))
+            if parsed.scheme and parsed.netloc:
+                origin = f"{parsed.scheme}://{parsed.netloc}"
+                _ORIGIN_CACHE[target] = (origin, now)
+                return origin
+        except Exception:
+            continue
     return target
 
 
