@@ -40,11 +40,11 @@ _STD_SESSION.headers.update({
 })
 
 
-def _get_cffi_session():
+def _get_cffi_session(custom_dns: bool = False):
     if _cffi_requests is None:
         return None
     sess = _cffi_requests.Session(impersonate="chrome")
-    if CurlOpt is not None:
+    if custom_dns and CurlOpt is not None:
         try:
             sess.curl.setopt(CurlOpt.IPRESOLVE, 1)
             sess.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
@@ -60,14 +60,15 @@ def _get_cffi_session():
 
 def _http_get_text(url: str, referer: str | None = None, timeout: int = 12) -> str:
     headers = {"Referer": referer} if referer else {}
-    cffi = _get_cffi_session()
-    if cffi is not None:
-        try:
-            resp = cffi.get(url, headers=headers, timeout=timeout, allow_redirects=True)
-            resp.raise_for_status()
-            return resp.text
-        except Exception:
-            pass
+    for custom_dns in (False, True):
+        cffi = _get_cffi_session(custom_dns=custom_dns)
+        if cffi is not None:
+            try:
+                resp = cffi.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+                resp.raise_for_status()
+                return resp.text
+            except Exception:
+                pass
 
     resp = _STD_SESSION.get(url, headers=headers, timeout=timeout, allow_redirects=True)
     resp.raise_for_status()
