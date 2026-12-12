@@ -1,0 +1,660 @@
+"""
+HDHub4u Search, Post Extractor & Bypasser
+==========================================
+Supports:
+- Search via Pingora/Typesense API (`search.pingora.fyi`) + HTML fallback
+- Movie & Series post scraping (`new18.hdhub4u.cl` / configurable `HDHUB4U_BASE_URL`)
+- Bypassing:
+  * `hubcdn.club` / `hubcdn.wiki` -> `r2.dev` / direct link
+  * `hubdrive.blog` -> `hubcloud.mov` -> `gamerxyt.com/hubcloud.php` -> FSL/R2, 10Gbps, Pixeldrain, Buzz
+  * `greenmotors.club` / `greenmotors.cc` / `gadgetsweb` (`s('o', ...)`) -> `hblinks.lol` -> HubCloud / HubDrive / HubCDN
+"""
+
+import base64
+import codecs
+import html
+import json
+import os
+import re
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
+
+from bs4 import BeautifulSoup
+import requests as _stdlib_requests
+
+try:
+    from curl_cffi import CurlOpt
+    from curl_cffi import requests as _cffi_requests
+except ImportError:
+    CurlOpt = None
+    _cffi_requests = None
+
+from nexdrive_bypasser import fast_head_location, resolve_hubcloud_direct
+
+DEFAULT_HDHUB4U_URL = os.getenv("HDHUB4U_BASE_URL", "https://new18.hdhub4u.cl").rstrip("/")
+PINGORA_SEARCH_URL = os.getenv(
+    "HDHUB4U_SEARCH_API_URL",
+    "https://search.pingora.fyi/collections/post/documents/search",
+)
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+}
+
+_DOWNLOAD_DOMAINS = (
+    "hubcdn",
+    "hubdrive",
+    "hubcloud",
+    "greenmotors",
+    "gadgetsweb",
+    "hblinks",
+    "cryptoinsights",
+    "gamerxyt",
+    "gdflix",
+    "filepress",
+    "filebee",
+    "pixeldrain",
+    "fuckingfast",
+    "vcloud",
+    "fastdl",
+    "nexdrive",
+    "gdtot",
+)
+
+_IGNORE_DOMAINS = (
+    "whatsapp.com",
+    "t.me",
+    "telegram.",
+    "imdb.com",
+    "catimages.org",
+    "youtube.com",
+    "youtu.be",
+    "facebook.com",
+    "twitter.com",
+    "instagram.com",
+)
+
+
+def _create_session():
+    if _cffi_requests is not None:
+        sess = _cffi_requests.Session(impersonate="chrome")
+        if CurlOpt is not None:
+            try:
+                sess.curl.setopt(CurlOpt.IPRESOLVE, 1)
+                sess.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
+            except Exception:
+                pass
+        sess.headers.update(DEFAULT_HEADERS)
+        return sess
+
+    sess = _stdlib_requests.Session()
+    sess.headers.update(DEFAULT_HEADERS)
+    return sess
+
+
+def detect_quality(text: str) -> str:
+    t = (text or "").lower()
+    if "2160p" in t or "4k" in t:
+        return "2160p 4K"
+    if "1080p" in t:
+        return "1080p"
+    if "720p" in t:
+        return "720p"
+    if "480p" in t:
+        return "480p"
+    return "Other"
+
+
+def search_hdhub4u(
+    query: str,
+    page: int = 1,
+    limit: int = 15,
+    base_url: str | None = None,
+) -> dict:
+    """
+    Search HDHub4u via `search.pingora.fyi` (Typesense proxy) with HTML fallback.
+    """
+    q = (query or "").strip()
+    origin = (base_url or os.getenv("HDHUB4U_BASE_URL") or DEFAULT_HDHUB4U_URL).strip().rstrip("/")
+    if not q:
+        return {"found": 0, "page": page, "base_url": origin, "results": []}
+
+    sess = _create_session()
+    results = []
+    total_found = 0
+
+    try:
+        resp = sess.get(
+            PINGORA_SEARCH_URL,
+            params={
+                "q": q,
+                "query_by": "post_title,category,stars,director,imdb_id",
+                "query_by_weights": "4,2,2,2,4",
+                "sort_by": "sort_by_date:desc",
+                "limit": limit,
+                "highlight_fields": "none",
+                "use_cache": "true",
+                "page": page,
+            },
+            headers={
+                "Accept": "application/json, text/plain, */*",
+                "Origin": origin,
+                "Referer": f"{origin}/search.html",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        total_found = int(payload.get("found") or 0)
+        for hit in payload.get("hits") or []:
+            doc = hit.get("document") or {}
+            permalink = (doc.get("permalink") or "").strip()
+            permalink_path = urlparse(permalink).path if permalink.startswith("http") else permalink
+            post_url = urljoin(f"{origin}/", permalink_path.lstrip("/")) if permalink_path else None
+            results.append(
+                {
+                    "id": str(doc.get("id") or ""),
+                    "title": (doc.get("post_title") or "").strip(),
+                    "url": post_url,
+                    "permalink": permalink_path,
+                    "imdb_id": doc.get("imdb_id"),
+                    "poster": doc.get("post_thumbnail"),
+                    "post_date": doc.get("post_date"),
+                    "categories": doc.get("category") or [],
+                    "stars": doc.get("stars") or [],
+                    "director": doc.get("director") or [],
+                }
+            )
+    except Exception:
+        # Fallback: scrape homepage / recent cards if search API fails
+        resp = sess.get(f"{origin}/", timeout=15, allow_redirects=True)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+        q_tokens = [tok.lower() for tok in re.findall(r"\w+", q)]
+        seen_urls = set()
+        for card in soup.select(".recent-movies li, article"):
+            a = card.select_one("a[href]")
+            if not a:
+                continue
+            title = (card.get_text(" ", strip=True) or "").strip()
+            if q_tokens and not all(tok in title.lower() for tok in q_tokens):
+                continue
+            href = urljoin(f"{origin}/", a["href"].strip().lstrip("/"))
+            if href in seen_urls:
+                continue
+            seen_urls.add(href)
+            img = card.select_one("img")
+            results.append(
+                {
+                    "id": None,
+                    "title": title,
+                    "url": href,
+                    "permalink": urlparse(href).path,
+                    "imdb_id": None,
+                    "poster": (img.get("data-src") or img.get("src")) if img else None,
+                    "post_date": None,
+                    "categories": [],
+                    "stars": [],
+                    "director": [],
+                }
+            )
+        total_found = len(results)
+
+    return {
+        "found": total_found,
+        "page": page,
+        "base_url": origin,
+        "results": results,
+    }
+
+
+def extract_hdhub4u_links(url: str) -> tuple[str, list[dict]]:
+    """
+    Scrape an HDHub4u post page and return `(page_title, links_list)`.
+    """
+    sess = _create_session()
+    target_url = (url or "").strip()
+    try:
+        resp = sess.get(target_url, timeout=20, allow_redirects=True)
+        resp.raise_for_status()
+    except Exception:
+        origin = (os.getenv("HDHUB4U_BASE_URL") or DEFAULT_HDHUB4U_URL).strip().rstrip("/")
+        parsed = urlparse(target_url)
+        fallback_url = urljoin(f"{origin}/", parsed.path.lstrip("/"))
+        if fallback_url != target_url:
+            resp = sess.get(fallback_url, timeout=20, allow_redirects=True)
+            resp.raise_for_status()
+        else:
+            raise
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    h1 = soup.find("h1")
+    page_title = re.sub(r"^\W+", "", h1.get_text(" ", strip=True)) if h1 else "HDHub4u Post"
+
+    container = soup.select_one("main, .page-body, .entry-content, article") or soup
+    results = []
+    seen = set()
+    current_heading = None
+
+    for el in container.find_all(["h3", "h4", "h5", "p", "a"]):
+        text = el.get_text(" ", strip=True)
+        if el.name in ["h3", "h4", "h5"]:
+            if any(k in text.lower() for k in ["480p", "720p", "1080p", "2160p", "4k", "episode", "season", "ep"]):
+                current_heading = text
+        elif el.name == "a" and el.get("href"):
+            href = el["href"].strip()
+            low = href.lower()
+            if not low.startswith("http"):
+                continue
+            if any(ign in low for ign in _IGNORE_DOMAINS):
+                continue
+            if not any(dom in low for dom in _DOWNLOAD_DOMAINS):
+                continue
+            if href in seen:
+                continue
+            seen.add(href)
+
+            host = urlparse(href).netloc
+            host_display = ".".join(p.capitalize() for p in host.split("."))
+            label = text or current_heading or host_display
+            q = detect_quality(f"{current_heading or ''} {label}")
+            is_batch = any(b in label.lower() for b in ("zip", "pack", "batch", "complete"))
+            heading_txt = current_heading or label
+            is_series = any(k in heading_txt.lower() for k in ("episode", "season", "ep "))
+            ltype = "batch_zip" if is_batch else ("episode" if is_series else "movie")
+
+            results.append(
+                {
+                    "quality": q,
+                    "server": label,
+                    "type": ltype,
+                    "heading": heading_txt,
+                    "url": href,
+                    "host": host_display,
+                }
+            )
+
+    return page_title, results
+
+
+def _decode_s_o_payload(encoded: str) -> str | None:
+    """
+    Decode GadgetsWeb / GreenMotors `s('o', '<encoded>')` payload:
+    base64 -> base64 -> ROT13 -> base64 -> JSON({"o": "<base64 url>"})
+    """
+    try:
+        step1 = base64.b64decode(encoded).decode("utf-8")
+        step2 = base64.b64decode(step1).decode("utf-8")
+        rot = codecs.decode(step2, "rot_13")
+        raw_json = base64.b64decode(rot).decode("utf-8")
+        data = json.loads(raw_json)
+        target_b64 = data.get("o")
+        if target_b64:
+            return base64.b64decode(target_b64).decode("utf-8")
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_hubcdn(url: str, referer: str | None = None) -> dict:
+    sess = _create_session()
+    headers = {"Referer": referer} if referer else {}
+    res = {
+        "status": "not_found",
+        "type": "hubcdn",
+        "url": url,
+        "direct_download_url": None,
+        "mirrors": {},
+    }
+    try:
+        r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
+        r.raise_for_status()
+        m_reurl = re.search(r'var\s+reurl\s*=\s*["\']([^"\']+)["\']', r.text)
+        if m_reurl:
+            reurl = m_reurl.group(1)
+            qs = parse_qs(urlparse(reurl).query)
+            r_b64 = qs.get("r", [None])[0]
+            if r_b64:
+                decoded_dl = base64.b64decode(r_b64).decode("utf-8", errors="ignore")
+                res["mirrors"]["hubcdn_dl"] = decoded_dl
+                dl_qs = parse_qs(urlparse(decoded_dl).query)
+                direct_link = dl_qs.get("link", [None])[0]
+                if direct_link:
+                    res["direct_download_url"] = unquote(direct_link)
+                    res["status"] = "success"
+                    return res
+
+        # Direct HTML fallback if R2/CDN link appears on page
+        m_r2 = re.search(r'https?://[^"\'\s<>]+\.(?:r2\.dev|r2\.cloudflarestorage\.com)/[^"\'\s<>]+', r.text)
+        if m_r2:
+            res["direct_download_url"] = m_r2.group(0)
+            res["status"] = "success"
+    except Exception as exc:
+        res["status"] = "error"
+        res["error"] = str(exc)
+    return res
+
+
+def _resolve_hubcloud_gamerxyt(url: str, referer: str | None = None) -> dict:
+    sess = _create_session()
+    headers = {"Referer": referer} if referer else {}
+    res = {
+        "status": "not_found",
+        "type": "hubcloud",
+        "title": None,
+        "url": url,
+        "direct_download_url": None,
+        "mirrors": {},
+    }
+
+    try:
+        r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+        if soup.title and soup.title.string:
+            res["title"] = html.unescape(soup.title.string.strip())
+
+        # If this is the /drive/... page, follow "Generate Direct Download Link" (gamerxyt.com/hubcloud.php)
+        gen_url = None
+        if "hubcloud.php" not in str(r.url):
+            for a in soup.find_all("a", href=True):
+                href = a["href"].strip()
+                if "hubcloud.php" in href or "generate direct download" in a.get_text(" ", strip=True).lower():
+                    gen_url = href
+                    break
+        else:
+            gen_url = str(r.url)
+
+        if not gen_url:
+            return res
+
+        r2 = sess.get(gen_url, headers={"Referer": str(r.url)}, timeout=15, allow_redirects=True)
+        r2.raise_for_status()
+        s2 = BeautifulSoup(r2.text, "html.parser")
+
+        fsl_urls = []
+        pixel_urls = []
+        gpdl_url = None
+        buzz_url = None
+
+        for a in s2.find_all("a", href=True):
+            href = a["href"].strip()
+            low = href.lower()
+            txt = a.get_text(" ", strip=True).lower()
+            if "r2.cloudflarestorage.com" in low or "r2.dev" in low:
+                fsl_urls.append(href)
+            elif "gpdl" in low or "10gbps" in txt:
+                gpdl_url = href
+            elif "pixeldrain" in low:
+                pixel_urls.append(href)
+            elif "fuckingfast" in low or "buzzheavier" in low or "buzz server" in txt:
+                buzz_url = href
+            elif "t3dl.php" in low:
+                res["mirrors"]["t3_server"] = href
+
+        if fsl_urls:
+            res["direct_download_url"] = fsl_urls[0]
+            res["mirrors"]["fsl_v2"] = fsl_urls[0]
+            if len(fsl_urls) > 1:
+                res["mirrors"]["fsl"] = fsl_urls[1]
+
+        if gpdl_url:
+            resolved_gpdl = resolve_hubcloud_direct(gpdl_url, referer=gen_url) or gpdl_url
+            res["mirrors"]["hubcloud_10gbps"] = resolved_gpdl
+            if not res["direct_download_url"]:
+                res["direct_download_url"] = resolved_gpdl
+
+        if pixel_urls:
+            # Skip known placeholder negn6f if a real link is present
+            real_px = [p for p in pixel_urls if "negn6f" not in p]
+            res["mirrors"]["pixeldrain"] = (real_px or pixel_urls)[0]
+
+        if buzz_url:
+            res["mirrors"]["buzz"] = buzz_url
+
+        if res["direct_download_url"] or res["mirrors"]:
+            res["status"] = "success"
+    except Exception as exc:
+        res["status"] = "error"
+        res["error"] = str(exc)
+
+    return res
+
+
+def _resolve_hubdrive(url: str, referer: str | None = None) -> dict:
+    sess = _create_session()
+    headers = {"Referer": referer} if referer else {}
+    res = {
+        "status": "not_found",
+        "type": "hubdrive",
+        "title": None,
+        "url": url,
+        "direct_download_url": None,
+        "mirrors": {},
+    }
+    try:
+        r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+        if soup.title and soup.title.string:
+            res["title"] = html.unescape(soup.title.string.strip())
+
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            low = href.lower()
+            if "hubcloud" in low and ("/drive/" in low or "hubcloud.php" in low):
+                hc = _resolve_hubcloud_gamerxyt(href, referer=str(r.url))
+                res["direct_download_url"] = hc.get("direct_download_url")
+                res["mirrors"].update(hc.get("mirrors") or {})
+                res["mirrors"]["hubcloud"] = href
+                if res["direct_download_url"] or res["mirrors"]:
+                    res["status"] = "success"
+                return res
+            elif "gdflix" in low:
+                res["mirrors"]["gdflix"] = href
+            elif "pixeldrain" in low:
+                res["mirrors"]["pixeldrain"] = href
+    except Exception as exc:
+        res["status"] = "error"
+        res["error"] = str(exc)
+    return res
+
+
+def _resolve_hblinks(url: str, referer: str | None = None) -> dict:
+    sess = _create_session()
+    headers = {"Referer": referer} if referer else {}
+    res = {
+        "status": "not_found",
+        "type": "hblinks",
+        "url": url,
+        "direct_download_url": None,
+        "mirrors": {},
+        "sub_links": [],
+    }
+    try:
+        r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+        sub_links = []
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            low = href.lower()
+            if any(dom in low for dom in ("hubcloud", "hubdrive", "hubcdn", "gdflix", "pixeldrain", "filepress")):
+                if href not in sub_links:
+                    sub_links.append(href)
+        res["sub_links"] = sub_links
+
+        # Resolve priority: hubcloud -> hubcdn -> hubdrive
+        ordered = (
+            [u for u in sub_links if "hubcloud" in u.lower()]
+            + [u for u in sub_links if "hubcdn" in u.lower()]
+            + [u for u in sub_links if "hubdrive" in u.lower()]
+        )
+        for sub_u in ordered:
+            sub_res = bypass_hdhub4u_url(sub_u, referer=str(r.url))
+            if sub_res.get("direct_download_url") and not res["direct_download_url"]:
+                res["direct_download_url"] = sub_res["direct_download_url"]
+            for k, v in (sub_res.get("mirrors") or {}).items():
+                res["mirrors"].setdefault(k, v)
+            if res["direct_download_url"]:
+                res["status"] = "success"
+                break
+        if not res["status"] == "success" and (res["mirrors"] or res["sub_links"]):
+            res["status"] = "success"
+    except Exception as exc:
+        res["status"] = "error"
+        res["error"] = str(exc)
+    return res
+
+
+def bypass_hdhub4u_url(url: str, referer: str | None = None) -> dict:
+    """
+    Bypass any HDHub4u intermediate/hoster link:
+    - `greenmotors.*` / `gadgetsweb.*` / `cryptoinsights.*`
+    - `hblinks.*`
+    - `hubcdn.*`
+    - `hubdrive.*`
+    - `hubcloud.*` / `gamerxyt.*`
+    """
+    target = (url or "").strip()
+    low = target.lower()
+
+    if any(dom in low for dom in ("greenmotors.", "gadgetsweb.", "cryptoinsights.")):
+        sess = _create_session()
+        try:
+            r = sess.get(target, headers={"Referer": referer or DEFAULT_HDHUB4U_URL}, timeout=15, allow_redirects=True)
+            r.raise_for_status()
+            m_s = re.search(r"s\(\s*['\"]o['\"]\s*,\s*['\"]([A-Za-z0-9+/=]+)['\"]", r.text)
+            if m_s:
+                decoded_url = _decode_s_o_payload(m_s.group(1))
+                if decoded_url:
+                    nested = bypass_hdhub4u_url(decoded_url, referer=str(r.url))
+                    nested["redirector_url"] = target
+                    nested["decoded_url"] = decoded_url
+                    return nested
+            return {"status": "not_found", "type": "redirector", "url": target}
+        except Exception as exc:
+            return {"status": "error", "type": "redirector", "url": target, "error": str(exc)}
+
+    if "hblinks." in low:
+        return _resolve_hblinks(target, referer=referer)
+
+    if "hubcdn." in low:
+        return _resolve_hubcdn(target, referer=referer)
+
+    if "hubdrive." in low:
+        return _resolve_hubdrive(target, referer=referer)
+
+    if "hubcloud." in low or "gamerxyt." in low:
+        if "gpdl" in low:
+            direct = resolve_hubcloud_direct(target, referer=referer or "https://hubcloud.mov/")
+            return {
+                "status": "success" if direct else "not_found",
+                "type": "hubcloud_gpdl",
+                "url": target,
+                "direct_download_url": direct or target,
+            }
+        return _resolve_hubcloud_gamerxyt(target, referer=referer)
+
+    # Generic fallback check for redirect Location
+    loc = fast_head_location(target, referer=referer)
+    if loc and loc != target:
+        return bypass_hdhub4u_url(loc, referer=target)
+
+    return {"status": "not_found", "type": "unknown", "url": target}
+
+
+def extract_hdhub4u_candidate_urls(bypass_result: dict) -> list[str]:
+    """Return ordered direct/mirror URLs from a `bypass_hdhub4u_url()` result."""
+    urls: list[str] = []
+
+    def _add(u: str | None):
+        if u and u.startswith("http") and u not in urls:
+            urls.append(u)
+
+    _add(bypass_result.get("direct_download_url"))
+    mirrors = bypass_result.get("mirrors") or {}
+    for key in ("fsl_v2", "fsl", "hubcloud_10gbps", "hubcdn_dl", "pixeldrain", "buzz", "gdflix", "t3_server", "hubcloud"):
+        _add(mirrors.get(key))
+    for sub_u in bypass_result.get("sub_links") or []:
+        _add(sub_u)
+    return urls
+
+
+def fetch_hdhub4u(
+    query: str | None = None,
+    url: str | None = None,
+    page: int = 1,
+    extract_top: bool = True,
+) -> dict:
+    """
+    Unified search + extraction helper for HDHub4u.
+    """
+    if url:
+        page_title, links = extract_hdhub4u_links(url.strip())
+        qualities_seen = []
+        for item in links:
+            q = item["quality"]
+            if q not in qualities_seen and q != "Other":
+                qualities_seen.append(q)
+        return {
+            "found": bool(links),
+            "source": "hdhub4u",
+            "title": page_title,
+            "url": url.strip(),
+            "qualities_available": qualities_seen,
+            "total_links": len(links),
+            "links": links,
+        }
+
+    search_data = search_hdhub4u(query=query or "", page=page)
+    matches = search_data["results"]
+    if not matches:
+        return {
+            "found": False,
+            "source": "hdhub4u",
+            "query": query,
+            "page": page,
+            "total_found": 0,
+            "base_url": search_data["base_url"],
+            "top_match": None,
+            "matches": [],
+            "links": [],
+            "qualities_available": [],
+        }
+
+    top = matches[0]
+    links = []
+    page_title = top.get("title")
+    qualities_seen = []
+    if extract_top and top.get("url"):
+        try:
+            extracted_title, links = extract_hdhub4u_links(top["url"])
+            if extracted_title:
+                page_title = extracted_title
+            for item in links:
+                q = item["quality"]
+                if q not in qualities_seen and q != "Other":
+                    qualities_seen.append(q)
+        except Exception:
+            links = []
+
+    return {
+        "found": True,
+        "source": "hdhub4u",
+        "query": query,
+        "page": page,
+        "total_found": search_data["found"],
+        "base_url": search_data["base_url"],
+        "title": page_title,
+        "top_match": top,
+        "matches": matches,
+        "qualities_available": qualities_seen,
+        "total_links": len(links),
+        "links": links,
+    }
