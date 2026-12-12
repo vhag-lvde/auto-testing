@@ -14,6 +14,12 @@ import re
 import html
 import base64
 from bms_extractor import DEFAULT_CITY, fetch_bookmyshow
+from cinevood_extractor import (
+    bypass_cinevood_url,
+    extract_cinevood_links,
+    fetch_cinevood,
+    search_cinevood,
+)
 from hdhub4u_extractor import (
     bypass_hdhub4u_url,
     extract_hdhub4u_candidate_urls,
@@ -126,6 +132,13 @@ def home():
             <code>GET /hdhub4u/search?q=&lt;query&gt;</code> &nbsp;|&nbsp; <code>GET /hdhub4u?q=&lt;query&gt;</code> &nbsp;|&nbsp; <code>GET /hdhub4u/bypass?url=&lt;url&gt;</code>
             <p>Searches HDHub4u, extracts post links, and bypasses HubCDN, HubDrive, HubCloud, GreenMotors, and HBLinks.</p>
             <p><b>Example Search:</b> <a href="/hdhub4u/search?q=john+wick" target="_blank">Test /hdhub4u/search endpoint</a></p>
+        </div>
+
+        <div class="endpoint">
+            <h3>5. CineVood Search, Extractor &amp; Bypasser</h3>
+            <code>GET /cinevood/search?q=&lt;query&gt;</code> &nbsp;|&nbsp; <code>GET /cinevood?q=&lt;query&gt;</code> &nbsp;|&nbsp; <code>GET /cinevood/bypass?url=&lt;url&gt;</code>
+            <p>Searches CineVood, extracts quality-wise links, and bypasses MobileJSR / FastDL / V-Cloud / HubCloud links.</p>
+            <p><b>Example Search:</b> <a href="/cinevood/search?q=john+wick" target="_blank">Test /cinevood/search endpoint</a></p>
         </div>
 
         <div class="endpoint">
@@ -322,6 +335,129 @@ def bypass_hdhub4u_endpoint(
     return res
 
 
+@app.get("/cinevood/search")
+def search_cinevood_endpoint(
+    q: str = Query(..., description="Movie or series search query on CineVood"),
+    page: int = Query(default=1, ge=1, description="Search page number"),
+    extract_top: bool = Query(default=False, description="Also extract download links for top match"),
+):
+    """
+    Searches CineVood for `q` and returns matching posts (and optionally top match download links).
+    """
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Missing 'q' query parameter.")
+
+    try:
+        if extract_top:
+            data = fetch_cinevood(query=query, page=page, extract_top=True)
+            if not data["found"]:
+                raise HTTPException(status_code=404, detail="No matching CineVood posts found.")
+            return {
+                "status": "success",
+                "source": "cinevood",
+                "query": query,
+                "page": page,
+                "total_found": data["total_found"],
+                "base_url": data["base_url"],
+                "title": data["title"],
+                "top_match": data["top_match"],
+                "qualities_available": data["qualities_available"],
+                "total_links": data["total_links"],
+                "links": data["links"],
+                "results": data["matches"],
+            }
+
+        data = search_cinevood(query=query, page=page)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"CineVood search failed: {str(e)}")
+
+    if not data["results"]:
+        raise HTTPException(status_code=404, detail="No matching CineVood posts found.")
+
+    return {
+        "status": "success",
+        "source": "cinevood",
+        "query": query,
+        "page": data["page"],
+        "total_found": data["found"],
+        "base_url": data["base_url"],
+        "top_match": data["results"][0],
+        "results": data["results"],
+    }
+
+
+@app.get("/cinevood")
+def get_cinevood(
+    url: str | None = Query(default=None, description="CineVood post URL"),
+    q: str | None = Query(default=None, description="Optional search query on CineVood"),
+):
+    """
+    Extract quality-grouped download links from a CineVood post URL,
+    or search CineVood by `q` and extract the top match's links.
+    """
+    if not url and not q:
+        raise HTTPException(status_code=400, detail="Provide either 'url' or 'q' query parameter.")
+
+    if q and not url:
+        data = fetch_cinevood(query=q.strip(), extract_top=True)
+        if not data["found"]:
+            raise HTTPException(status_code=404, detail="No matching CineVood posts found.")
+        top = data["top_match"] or {}
+        return {
+            "status": "success",
+            "source": "cinevood",
+            "query": q.strip(),
+            "title": data["title"],
+            "url": top.get("url"),
+            "total_found": data["total_found"],
+            "total_links": data["total_links"],
+            "qualities_available": data["qualities_available"],
+            "results": data["links"],
+            "matches": data["matches"],
+        }
+
+    try:
+        page_title, results = extract_cinevood_links(url.strip())
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to fetch CineVood page: {str(e)}")
+
+    qualities_seen = []
+    batch_zip = []
+    for r in results:
+        qual = r["quality"]
+        if qual not in qualities_seen and qual != "Other":
+            qualities_seen.append(qual)
+        if r["type"] == "batch_zip":
+            batch_zip.append(r)
+
+    return {
+        "status": "success",
+        "source": "cinevood",
+        "title": page_title,
+        "url": url,
+        "total_links": len(results),
+        "qualities_available": qualities_seen,
+        "results": results,
+        "batch_zip_links": batch_zip,
+    }
+
+
+@app.get("/cinevood/bypass")
+def bypass_cinevood_endpoint(
+    url: str = Query(..., description="MobileJSR, NexDrive, FastDL, V-Cloud, or HubCloud URL"),
+):
+    """
+    Bypasses CineVood hoster/redirector links to extract direct download URLs.
+    """
+    if not url or not url.strip():
+        raise HTTPException(status_code=400, detail="Missing 'url' query parameter.")
+
+    return bypass_cinevood_url(url.strip())
+
+
 @app.get("/1tamilmv")
 def get_1tamilmv(
     q: str = Query(..., description="Search query for 1TamilMV (e.g., scene)"),
@@ -465,8 +601,8 @@ def bypass_link(url: str = Query(..., description="NexDrive, V-Cloud, FastDL, or
             }
         }
 
-    # Case 4: NexDrive page (Movie or Series)
-    elif "nexdrive." in target:
+    # Case 4: NexDrive / MobileJSR page (Movie or Series)
+    elif "nexdrive." in low_target or "mobilejsr." in low_target:
         page_title, is_series, blocks = extract_nexdrive_page(target)
         if not blocks:
             raise HTTPException(status_code=404, detail="No supported download links found on this Nexdrive page.")
