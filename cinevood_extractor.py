@@ -277,12 +277,45 @@ def extract_cinevood_links(url: str) -> tuple[str, list[dict]]:
     return page_title, results
 
 
-def bypass_cinevood_url(url: str) -> dict:
+def bypass_cinevood_url(url: str, quality: str | None = None) -> dict:
     """
-    Bypass CineVood hosters (`mobilejsr`, `nexdrive`, `vcloud`, `fastdl`, `hubcloud`, `hubdrive`, `hubcdn`).
+    Bypass CineVood post URLs (auto-extracting links first) OR CineVood hosters
+    (`mobilejsr`, `nexdrive`, `mcloud`, `vcloud`, `fastdl`, `hubcloud`, `hubdrive`, `hubcdn`).
     """
     target = (url or "").strip()
     low = target.lower()
+
+    # If caller passed a CineVood post page URL directly, extract & bypass the best/matching link
+    if "cinevood" in low:
+        page_title, links = extract_cinevood_links(target)
+        if not links:
+            return {
+                "status": "not_found",
+                "type": "cinevood_post",
+                "title": page_title,
+                "url": target,
+                "available_links": [],
+                "candidate_urls": [],
+            }
+
+        chosen = links[0]
+        if quality:
+            q_low = quality.strip().lower()
+            matched = [item for item in links if q_low in (item.get("quality") or "").lower() or q_low in (item.get("heading") or "").lower()]
+            if matched:
+                chosen = matched[0]
+
+        nested = bypass_cinevood_url(chosen["url"])
+        return {
+            "status": nested.get("status") or "not_found",
+            "type": "cinevood_post",
+            "post_title": page_title,
+            "post_url": target,
+            "selected_link": chosen,
+            "available_links": links,
+            "bypassed": nested,
+            "candidate_urls": nested.get("candidate_urls") or [],
+        }
 
     if any(dom in low for dom in ("hubcdn.", "hubdrive.", "greenmotors.", "gadgetsweb.", "hblinks.", "cryptoinsights.", "gamerxyt.")) or (
         "hubcloud." in low and ("/drive/" in low or "hubcloud.php" in low)
