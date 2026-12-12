@@ -14,9 +14,12 @@ import base64
 import codecs
 import html
 import json
+import logging
 import os
 import re
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
+
+logger = logging.getLogger("vegamovies.hdhub4u")
 
 from bs4 import BeautifulSoup
 import requests as _stdlib_requests
@@ -80,10 +83,10 @@ _IGNORE_DOMAINS = (
 )
 
 
-def _create_session():
+def _create_session(custom_dns: bool = False):
     if _cffi_requests is not None:
         sess = _cffi_requests.Session(impersonate="chrome")
-        if CurlOpt is not None:
+        if custom_dns and CurlOpt is not None:
             try:
                 sess.curl.setopt(CurlOpt.IPRESOLVE, 1)
                 sess.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
@@ -95,6 +98,62 @@ def _create_session():
     sess = _stdlib_requests.Session()
     sess.headers.update(DEFAULT_HEADERS)
     return sess
+
+
+def _query_pingora_api(search_url: str, params: dict, origin: str) -> dict | None:
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Origin": origin,
+        "Referer": f"{origin}/search.html",
+    }
+    attempts = [
+        ("cffi_default", lambda: _create_session(custom_dns=False)),
+        ("std_requests", lambda: _stdlib_requests.Session()),
+        ("cffi_custom_dns", lambda: _create_session(custom_dns=True)),
+    ]
+    for label, make_sess in attempts:
+        try:
+            sess = make_sess()
+            resp = sess.get(search_url, params=params, headers=headers, timeout=15)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            logger.warning("HDHub4u Pingora attempt (%s) failed for %s: %s", label, search_url, exc)
+    return None
+
+
+def _discover_search_proxy_url(origin: str) -> str | None:
+    for custom_dns in (False, True):
+        try:
+            sess = _create_session(custom_dns=custom_dns)
+            r = sess.get(f"{origin}/search.html", timeout=12)
+            m = re.search(r'proxyUrl\s*:\s*["\']([^"\']+)["\']', r.text)
+            if m:
+                return m.group(1).strip()
+        except Exception:
+            continue
+    return None
+
+
+def _score_title_match(query: str, title: str) -> int:
+    q_clean = re.sub(r"[^\w]+", " ", (query or "").lower()).strip()
+    t_clean = re.sub(r"[^\w]+", " ", (title or "").lower()).strip()
+    if not q_clean or not t_clean:
+        return 0
+    # Strip HDHub4u boilerplate suffixes when scoring
+    t_head = re.split(r"\s+(?:web-dl|bluray|hdrip|hdtc|pre-dvd|season|480p|720p|1080p|4k)\b", t_clean, maxsplit=1)[0]
+    t_compact = re.sub(r"\s+", "", t_head)
+    q_compact = re.sub(r"\s+", "", q_clean)
+
+    score = 0
+    if q_clean in t_head or q_compact in t_compact:
+        score += 10
+    tokens = [tok for tok in q_clean.split() if tok]
+    if tokens and all(re.search(rf"\b{re.escape(tok)}\b", t_head) for tok in tokens):
+        score += 6
+    elif tokens and all(tok in t_head for tok in tokens):
+        score += 3
+    return score
 
 
 def detect_quality(text: str) -> str:
@@ -117,39 +176,34 @@ def search_hdhub4u(
     base_url: str | None = None,
 ) -> dict:
     """
-    Search HDHub4u via `search.pingora.fyi` (Typesense proxy) with HTML fallback.
+    Search HDHub4u via `search.pingora.fyi` (Typesense proxy) with dynamic proxy discovery & clean HTML fallback.
     """
     q = (query or "").strip()
     origin = (base_url or os.getenv("HDHUB4U_BASE_URL") or DEFAULT_HDHUB4U_URL).strip().rstrip("/")
     if not q:
         return {"found": 0, "page": page, "base_url": origin, "results": []}
 
-    sess = _create_session()
+    params = {
+        "q": q,
+        "query_by": "post_title,category,stars,director,imdb_id",
+        "query_by_weights": "4,2,2,2,4",
+        "sort_by": "sort_by_date:desc",
+        "limit": limit,
+        "highlight_fields": "none",
+        "use_cache": "true",
+        "page": page,
+    }
+
+    payload = _query_pingora_api(PINGORA_SEARCH_URL, params=params, origin=origin)
+    if payload is None:
+        discovered_url = _discover_search_proxy_url(origin)
+        if discovered_url and discovered_url != PINGORA_SEARCH_URL:
+            payload = _query_pingora_api(discovered_url, params=params, origin=origin)
+
     results = []
     total_found = 0
 
-    try:
-        resp = sess.get(
-            PINGORA_SEARCH_URL,
-            params={
-                "q": q,
-                "query_by": "post_title,category,stars,director,imdb_id",
-                "query_by_weights": "4,2,2,2,4",
-                "sort_by": "sort_by_date:desc",
-                "limit": limit,
-                "highlight_fields": "none",
-                "use_cache": "true",
-                "page": page,
-            },
-            headers={
-                "Accept": "application/json, text/plain, */*",
-                "Origin": origin,
-                "Referer": f"{origin}/search.html",
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
+    if payload is not None:
         total_found = int(payload.get("found") or 0)
         for hit in payload.get("hits") or []:
             doc = hit.get("document") or {}
@@ -170,26 +224,49 @@ def search_hdhub4u(
                     "director": doc.get("director") or [],
                 }
             )
-    except Exception:
-        # Fallback: scrape homepage / recent cards if search API fails
-        resp = sess.get(f"{origin}/", timeout=15, allow_redirects=True)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
-        q_tokens = [tok.lower() for tok in re.findall(r"\w+", q)]
-        seen_urls = set()
-        for card in soup.select(".recent-movies li, article"):
-            a = card.select_one("a[href]")
-            if not a:
-                continue
-            title = (card.get_text(" ", strip=True) or "").strip()
-            if q_tokens and not all(tok in title.lower() for tok in q_tokens):
-                continue
-            href = urljoin(f"{origin}/", a["href"].strip().lstrip("/"))
-            if href in seen_urls:
-                continue
-            seen_urls.add(href)
-            img = card.select_one("img")
-            results.append(
+        return {
+            "found": total_found,
+            "page": page,
+            "base_url": origin,
+            "results": results,
+        }
+
+    # Fallback: scrape homepage recent cards ONLY with strict title relevance scoring
+    resp = None
+    for sess in (_create_session(custom_dns=False), _stdlib_requests.Session(), _create_session(custom_dns=True)):
+        try:
+            r = sess.get(f"{origin}/", timeout=15, allow_redirects=True)
+            r.raise_for_status()
+            resp = r
+            break
+        except Exception:
+            continue
+
+    if resp is None:
+        return {"found": 0, "page": page, "base_url": origin, "results": []}
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    seen_urls = set()
+    scored_results = []
+    for card in soup.select(".recent-movies li, article"):
+        a = card.select_one("figcaption a[href], h2 a[href], h3 a[href], a[href]")
+        if not a:
+            continue
+        title_el = card.select_one("figcaption, h2, h3, .movie-title, p")
+        title = (title_el.get_text(" ", strip=True) if title_el else a.get_text(" ", strip=True)).strip()
+        if not title:
+            continue
+        score = _score_title_match(q, title)
+        if score <= 0:
+            continue
+        href = urljoin(f"{origin}/", a["href"].strip().lstrip("/"))
+        if href in seen_urls:
+            continue
+        seen_urls.add(href)
+        img = card.select_one("img")
+        scored_results.append(
+            (
+                score,
                 {
                     "id": None,
                     "title": title,
@@ -201,12 +278,14 @@ def search_hdhub4u(
                     "categories": [],
                     "stars": [],
                     "director": [],
-                }
+                },
             )
-        total_found = len(results)
+        )
 
+    scored_results.sort(key=lambda pair: pair[0], reverse=True)
+    results = [item for _, item in scored_results]
     return {
-        "found": total_found,
+        "found": len(results),
         "page": page,
         "base_url": origin,
         "results": results,
