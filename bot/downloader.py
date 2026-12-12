@@ -47,7 +47,9 @@ except ImportError:
     YoutubeDL = None
 
 from bot.wzml_direct import DirectDownloadLinkException, direct_link_generator
+from hdhub4u_extractor import bypass_hdhub4u_url, extract_hdhub4u_candidate_urls, extract_hdhub4u_links
 from nexdrive_bypasser import bypass_nexdrive_url, extract_candidate_download_urls
+from vegamovie import extract_download_links
 
 logger = logging.getLogger("vegamovies.downloader")
 
@@ -226,13 +228,14 @@ def _try_wzml_direct(url: str) -> tuple[str | dict | list | None, str | None]:
         return None, None
 
 
-def resolve_download_candidates(url: str) -> list[tuple[str, str | None]]:
+def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, str | None]]:
     """
-    Given any URL (NexDrive, VegaMovies link, Pixeldrain, GDFlix, Hubdrive, Mediafire, Direct HTTP, Magnet):
+    Given any URL (NexDrive, HDHub4u post/hoster, VegaMovies post/link, Pixeldrain,
+    GDFlix, Hubdrive, Mediafire, Direct HTTP, Magnet):
     Returns ordered list of `(direct_url, optional_header)` candidates ready to download.
     """
     target = (url or "").strip()
-    if not target:
+    if not target or _depth > 2:
         return []
 
     if target.startswith("magnet:"):
@@ -259,6 +262,40 @@ def resolve_download_candidates(url: str) -> list[tuple[str, str | None]]:
                     candidates.append((u, dict_hdr))
 
     low = target.lower()
+
+    # Handle VegaMovies or HDHub4u movie post page URLs directly
+    if "vegamovi" in low:
+        try:
+            _, links = extract_download_links(target)
+            picked = pick_best_vegamovies_link(links)
+            if picked and picked.get("url"):
+                return resolve_download_candidates(picked["url"], _depth=_depth + 1)
+        except Exception as exc:
+            logger.warning("Failed extracting VegaMovies post %s: %s", target, exc)
+
+    if "hdhub4u" in low:
+        try:
+            _, links = extract_hdhub4u_links(target)
+            picked = pick_best_vegamovies_link(links)
+            if picked and picked.get("url"):
+                return resolve_download_candidates(picked["url"], _depth=_depth + 1)
+        except Exception as exc:
+            logger.warning("Failed extracting HDHub4u post %s: %s", target, exc)
+
+    # Handle HDHub4u intermediate/hoster links (HubCDN, HubDrive, GreenMotors, HBLinks, HubCloud /drive/ or hubcloud.php)
+    if any(dom in low for dom in ("hubcdn.", "hubdrive.", "greenmotors.", "gadgetsweb.", "hblinks.", "cryptoinsights.", "gamerxyt.")) or (
+        "hubcloud." in low and ("/drive/" in low or "hubcloud.php" in low)
+    ):
+        bypass_res = bypass_hdhub4u_url(target)
+        raw_urls = extract_hdhub4u_candidate_urls(bypass_res)
+        for raw_u in raw_urls:
+            resolved, hdr = _try_wzml_direct(raw_u)
+            if resolved:
+                _push(resolved, hdr)
+            else:
+                _push(raw_u, None)
+        return candidates
+
     if any(dom in low for dom in _NEXDRIVE_DOMAINS):
         bypass_res = bypass_nexdrive_url(target)
         raw_urls = extract_candidate_download_urls(bypass_res)
