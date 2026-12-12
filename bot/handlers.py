@@ -25,6 +25,7 @@ from bot.downloader import (
 )
 from bot.media import fetch_bms_and_save_thumbnail
 from bot.parser import NoResultRequest, is_no_result_message, parse_no_result_message
+from hdhub4u_extractor import fetch_hdhub4u, search_hdhub4u
 from tamilmv_extractor import fetch_1tamilmv
 from vegamovie import fetch_vegamovies, search_vegamovies
 
@@ -173,7 +174,7 @@ async def process_no_result_request(
     try:
         logger.info("Processing #NoResults request: query=%r user_id=%s name=%s", req.query, req.user_id, req.name)
 
-        # Run BMS, 1TamilMV, and VegaMovies (with top post link extraction) concurrently
+        # Run BMS, 1TamilMV, VegaMovies, and HDHub4u searches concurrently
         bms_task = asyncio.to_thread(
             fetch_bms_and_save_thumbnail,
             req.query,
@@ -182,11 +183,13 @@ async def process_no_result_request(
         )
         tmv_task = asyncio.to_thread(fetch_1tamilmv, req.query)
         vega_task = asyncio.to_thread(fetch_vegamovies, req.query, None, 1, True)
+        hdhub_task = asyncio.to_thread(fetch_hdhub4u, req.query, None, 1, True)
 
-        bms_info, tmv_res, vega_res = await asyncio.gather(
+        bms_info, tmv_res, vega_res, hdhub_res = await asyncio.gather(
             bms_task,
             tmv_task,
             vega_task,
+            hdhub_task,
             return_exceptions=True,
         )
 
@@ -199,9 +202,13 @@ async def process_no_result_request(
         if isinstance(vega_res, Exception):
             logger.warning("VegaMovies search error for %r: %s", req.query, vega_res)
             vega_res = {"found": False, "links": [], "matches": []}
+        if isinstance(hdhub_res, Exception):
+            logger.warning("HDHub4u search error for %r: %s", req.query, hdhub_res)
+            hdhub_res = {"found": False, "links": [], "matches": []}
 
         chosen_tmv = pick_best_magnet(tmv_res.get("qualities") or [], config.preferred_qualities)
         chosen_vega = pick_best_vegamovies_link(vega_res.get("links") or [], config.preferred_qualities)
+        chosen_hdhub = pick_best_vegamovies_link(hdhub_res.get("links") or [], config.preferred_qualities)
         thumb_path: Path | None = bms_info.get("telegram_thumb_path") or bms_info.get("saved_image_path")
 
         dl_res = None
@@ -220,7 +227,7 @@ async def process_no_result_request(
             if dl_res.success and dl_res.files:
                 used_source = "1tamilmv"
 
-        # 2. Fallback (or primary when 1TamilMV has no match): VegaMovies -> NexDrive -> WZML direct download
+        # 2. Fallback: VegaMovies -> NexDrive -> WZML direct download
         if (dl_res is None or not dl_res.success or not dl_res.files) and chosen_vega and chosen_vega.get("url"):
             logger.info(
                 "Trying VegaMovies -> NexDrive pipeline (%s) for %r: %s",
@@ -238,8 +245,26 @@ async def process_no_result_request(
                 used_source = "vegamovies_nexdrive"
                 chosen_quality = {"quality": chosen_vega.get("quality") or "HD"}
 
+        # 3. Fallback: HDHub4u -> HubCDN/HubDrive/HubCloud/GreenMotors -> WZML direct download
+        if (dl_res is None or not dl_res.success or not dl_res.files) and chosen_hdhub and chosen_hdhub.get("url"):
+            logger.info(
+                "Trying HDHub4u pipeline (%s) for %r: %s",
+                chosen_hdhub.get("quality"),
+                req.query,
+                chosen_hdhub["url"],
+            )
+            dl_res = await download_any(
+                source_url=chosen_hdhub["url"],
+                output_dir=job_dir,
+                downloader_cmd=config.magnet_downloader_cmd,
+                max_file_mb=config.max_telegram_file_mb,
+            )
+            if dl_res.success and dl_res.files:
+                used_source = "hdhub4u"
+                chosen_quality = {"quality": chosen_hdhub.get("quality") or "HD"}
+
         if dl_res is None:
-            logger.info("No 1TamilMV magnet or VegaMovies link found for %r", req.query)
+            logger.info("No 1TamilMV, VegaMovies, or HDHub4u link found for %r", req.query)
             return {
                 "status": "not_found",
                 "query": req.query,
@@ -266,7 +291,12 @@ async def process_no_result_request(
             logger.error("FILE_CHANNEL_ID is not configured; cannot upload downloaded file.")
             return {"status": "missing_file_channel", "files": [str(f) for f in dl_res.files]}
 
-        meta_title = (tmv_res if used_source == "1tamilmv" else vega_res) or {}
+        if used_source == "1tamilmv":
+            meta_title = tmv_res
+        elif used_source == "hdhub4u":
+            meta_title = hdhub_res
+        else:
+            meta_title = vega_res
         uploaded_ids = []
         for file_path in dl_res.files:
             caption = _build_upload_caption(
@@ -316,6 +346,7 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             "• /bms <code>movie name</code> — Search BMS & fetch xxlarge poster\n"
             "• /1tamilmv <code>movie name</code> — Search 1TamilMV magnets\n"
             "• /vega <code>movie name</code> — Search VegaMovies posts\n"
+            "• /hdhub <code>movie name</code> — Search HDHub4u posts\n"
             "• /dl <code>url or magnet</code> — Download & upload any link to File Channel\n\n"
             f"<b>Downloader Backend:</b> <code>{backend}</code>"
         )
@@ -417,6 +448,35 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             return
 
         lines = [f"<b>🎥 VegaMovies Results ({data.get('found', len(results))})</b>\n"]
+        for idx, item in enumerate(results[:5], start=1):
+            title = html.escape(str(item.get("title") or "Untitled"))
+            url = html.escape(str(item.get("url") or ""))
+            lines.append(f"{idx}. <a href=\"{url}\">{title}</a>")
+
+        await status_msg.edit_text("\n".join(lines)[:4000], parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+    @app.on_message(filters.command(["hdhub", "hdhub4u"]))
+    async def cmd_hdhub(client: Client, message: Message):
+        if not _is_admin(message, config):
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            await message.reply_text("Usage: <code>/hdhub john wick</code>", parse_mode=ParseMode.HTML)
+            return
+        query = parts[1].strip()
+        status_msg = await message.reply_text(f"🔍 Searching HDHub4u for <b>{html.escape(query)}</b>...", parse_mode=ParseMode.HTML)
+        try:
+            data = await asyncio.to_thread(search_hdhub4u, query)
+        except Exception as exc:
+            await status_msg.edit_text(f"❌ HDHub4u error: <code>{html.escape(str(exc))}</code>", parse_mode=ParseMode.HTML)
+            return
+
+        results = data.get("results") or []
+        if not results:
+            await status_msg.edit_text("❌ HDHub4u par koi result nahi mila.")
+            return
+
+        lines = [f"<b>🎬 HDHub4u Results ({data.get('found', len(results))})</b>\n"]
         for idx, item in enumerate(results[:5], start=1):
             title = html.escape(str(item.get("title") or "Untitled"))
             url = html.escape(str(item.get("url") or ""))
