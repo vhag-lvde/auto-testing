@@ -380,9 +380,36 @@ def _decode_s_o_payload(encoded: str) -> str | None:
     return None
 
 
+def _safe_bypass_get(url: str, referer: str | None = None, timeout: int = 12):
+    """
+    Use standard `requests` first (fast, pure Python, thread-safe inside FastAPI workers),
+    falling back to `curl_cffi` only if `requests` is blocked or fails.
+    """
+    headers = dict(DEFAULT_HEADERS)
+    if referer:
+        headers["Referer"] = referer
+
+    try:
+        r = _stdlib_requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        if r.status_code < 400:
+            return r
+    except Exception:
+        pass
+
+    for custom_dns in (False, True):
+        sess = _create_session(custom_dns=custom_dns)
+        try:
+            r = sess.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+            r.raise_for_status()
+            return r
+        except Exception:
+            if custom_dns:
+                raise
+        finally:
+            sess.close()
+
+
 def _resolve_hubcdn(url: str, referer: str | None = None) -> dict:
-    sess = _create_session()
-    headers = {"Referer": referer} if referer else {}
     res = {
         "status": "not_found",
         "type": "hubcdn",
@@ -391,8 +418,7 @@ def _resolve_hubcdn(url: str, referer: str | None = None) -> dict:
         "mirrors": {},
     }
     try:
-        r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
-        r.raise_for_status()
+        r = _safe_bypass_get(url, referer=referer, timeout=12)
         m_reurl = re.search(r'var\s+reurl\s*=\s*["\']([^"\']+)["\']', r.text)
         if m_reurl:
             reurl = m_reurl.group(1)
@@ -416,14 +442,10 @@ def _resolve_hubcdn(url: str, referer: str | None = None) -> dict:
     except Exception as exc:
         res["status"] = "error"
         res["error"] = str(exc)
-    finally:
-        sess.close()
     return res
 
 
 def _resolve_hubcloud_gamerxyt(url: str, referer: str | None = None) -> dict:
-    sess = _create_session()
-    headers = {"Referer": referer} if referer else {}
     res = {
         "status": "not_found",
         "type": "hubcloud",
@@ -434,8 +456,7 @@ def _resolve_hubcloud_gamerxyt(url: str, referer: str | None = None) -> dict:
     }
 
     try:
-        r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
-        r.raise_for_status()
+        r = _safe_bypass_get(url, referer=referer, timeout=12)
         soup = BeautifulSoup(r.text, "html.parser")
         if soup.title and soup.title.string:
             res["title"] = html.unescape(soup.title.string.strip())
@@ -454,8 +475,7 @@ def _resolve_hubcloud_gamerxyt(url: str, referer: str | None = None) -> dict:
         if not gen_url:
             return res
 
-        r2 = sess.get(gen_url, headers={"Referer": str(r.url)}, timeout=15, allow_redirects=True)
-        r2.raise_for_status()
+        r2 = _safe_bypass_get(gen_url, referer=str(r.url), timeout=12)
         s2 = BeautifulSoup(r2.text, "html.parser")
 
         fsl_urls = []
@@ -505,15 +525,11 @@ def _resolve_hubcloud_gamerxyt(url: str, referer: str | None = None) -> dict:
     except Exception as exc:
         res["status"] = "error"
         res["error"] = str(exc)
-    finally:
-        sess.close()
 
     return res
 
 
 def _resolve_hubdrive(url: str, referer: str | None = None) -> dict:
-    sess = _create_session()
-    headers = {"Referer": referer} if referer else {}
     res = {
         "status": "not_found",
         "type": "hubdrive",
@@ -523,8 +539,7 @@ def _resolve_hubdrive(url: str, referer: str | None = None) -> dict:
         "mirrors": {},
     }
     try:
-        r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
-        r.raise_for_status()
+        r = _safe_bypass_get(url, referer=referer, timeout=12)
         soup = BeautifulSoup(r.text, "html.parser")
         if soup.title and soup.title.string:
             res["title"] = html.unescape(soup.title.string.strip())
@@ -547,14 +562,10 @@ def _resolve_hubdrive(url: str, referer: str | None = None) -> dict:
     except Exception as exc:
         res["status"] = "error"
         res["error"] = str(exc)
-    finally:
-        sess.close()
     return res
 
 
 def _resolve_hblinks(url: str, referer: str | None = None) -> dict:
-    sess = _create_session()
-    headers = {"Referer": referer} if referer else {}
     res = {
         "status": "not_found",
         "type": "hblinks",
@@ -564,8 +575,7 @@ def _resolve_hblinks(url: str, referer: str | None = None) -> dict:
         "sub_links": [],
     }
     try:
-        r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
-        r.raise_for_status()
+        r = _safe_bypass_get(url, referer=referer, timeout=12)
         soup = BeautifulSoup(r.text, "html.parser")
         sub_links = []
         for a in soup.find_all("a", href=True):
@@ -596,8 +606,6 @@ def _resolve_hblinks(url: str, referer: str | None = None) -> dict:
     except Exception as exc:
         res["status"] = "error"
         res["error"] = str(exc)
-    finally:
-        sess.close()
     return res
 
 
@@ -614,10 +622,8 @@ def bypass_hdhub4u_url(url: str, referer: str | None = None) -> dict:
     low = target.lower()
 
     if any(dom in low for dom in ("greenmotors.", "gadgetsweb.", "cryptoinsights.")):
-        sess = _create_session()
         try:
-            r = sess.get(target, headers={"Referer": referer or DEFAULT_HDHUB4U_URL}, timeout=15, allow_redirects=True)
-            r.raise_for_status()
+            r = _safe_bypass_get(target, referer=referer or DEFAULT_HDHUB4U_URL, timeout=12)
             m_s = re.search(r"s\(\s*['\"]o['\"]\s*,\s*['\"]([A-Za-z0-9+/=]+)['\"]", r.text)
             if m_s:
                 decoded_url = _decode_s_o_payload(m_s.group(1))
@@ -629,8 +635,6 @@ def bypass_hdhub4u_url(url: str, referer: str | None = None) -> dict:
             return {"status": "not_found", "type": "redirector", "url": target}
         except Exception as exc:
             return {"status": "error", "type": "redirector", "url": target, "error": str(exc)}
-        finally:
-            sess.close()
 
     if "hblinks." in low:
         return _resolve_hblinks(target, referer=referer)
