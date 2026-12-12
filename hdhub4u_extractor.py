@@ -416,6 +416,8 @@ def _resolve_hubcdn(url: str, referer: str | None = None) -> dict:
     except Exception as exc:
         res["status"] = "error"
         res["error"] = str(exc)
+    finally:
+        sess.close()
     return res
 
 
@@ -483,10 +485,12 @@ def _resolve_hubcloud_gamerxyt(url: str, referer: str | None = None) -> dict:
                 res["mirrors"]["fsl"] = fsl_urls[1]
 
         if gpdl_url:
-            resolved_gpdl = resolve_hubcloud_direct(gpdl_url, referer=gen_url) or gpdl_url
-            res["mirrors"]["hubcloud_10gbps"] = resolved_gpdl
             if not res["direct_download_url"]:
+                resolved_gpdl = resolve_hubcloud_direct(gpdl_url, referer=gen_url) or gpdl_url
+                res["mirrors"]["hubcloud_10gbps"] = resolved_gpdl
                 res["direct_download_url"] = resolved_gpdl
+            else:
+                res["mirrors"]["hubcloud_10gbps"] = gpdl_url
 
         if pixel_urls:
             # Skip known placeholder negn6f if a real link is present
@@ -501,6 +505,8 @@ def _resolve_hubcloud_gamerxyt(url: str, referer: str | None = None) -> dict:
     except Exception as exc:
         res["status"] = "error"
         res["error"] = str(exc)
+    finally:
+        sess.close()
 
     return res
 
@@ -541,6 +547,8 @@ def _resolve_hubdrive(url: str, referer: str | None = None) -> dict:
     except Exception as exc:
         res["status"] = "error"
         res["error"] = str(exc)
+    finally:
+        sess.close()
     return res
 
 
@@ -588,6 +596,8 @@ def _resolve_hblinks(url: str, referer: str | None = None) -> dict:
     except Exception as exc:
         res["status"] = "error"
         res["error"] = str(exc)
+    finally:
+        sess.close()
     return res
 
 
@@ -619,6 +629,8 @@ def bypass_hdhub4u_url(url: str, referer: str | None = None) -> dict:
             return {"status": "not_found", "type": "redirector", "url": target}
         except Exception as exc:
             return {"status": "error", "type": "redirector", "url": target, "error": str(exc)}
+        finally:
+            sess.close()
 
     if "hblinks." in low:
         return _resolve_hblinks(target, referer=referer)
