@@ -9,7 +9,7 @@ works identically on Linux (Koyeb/Render/Heroku/VPS) and Windows.
 from concurrent.futures import ThreadPoolExecutor
 import html
 import re
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import requests as _stdlib_requests
@@ -58,14 +58,16 @@ def _get_cffi_session(custom_dns: bool = False):
     return sess
 
 
-def _http_get_text(url: str, referer: str | None = None, timeout: int = 12) -> str:
+def _http_get_text(url: str, referer: str | None = None, timeout: int = 10) -> str:
     headers = {"Referer": referer} if referer else {}
+    last_err = None
     try:
         resp = _STD_SESSION.get(url, headers=headers, timeout=timeout, allow_redirects=True)
         if resp.status_code < 400:
             return resp.text
-    except Exception:
-        pass
+        last_err = RuntimeError(f"HTTP {resp.status_code} at {url}")
+    except Exception as exc:
+        last_err = exc
 
     for custom_dns in (False, True):
         cffi = _get_cffi_session(custom_dns=custom_dns)
@@ -74,14 +76,12 @@ def _http_get_text(url: str, referer: str | None = None, timeout: int = 12) -> s
                 resp = cffi.get(url, headers=headers, timeout=timeout, allow_redirects=True)
                 resp.raise_for_status()
                 return resp.text
-            except Exception:
-                pass
+            except Exception as exc:
+                last_err = exc
             finally:
                 cffi.close()
 
-    resp = _STD_SESSION.get(url, headers=headers, timeout=timeout, allow_redirects=True)
-    resp.raise_for_status()
-    return resp.text
+    raise last_err or RuntimeError(f"Failed to fetch {url}")
 
 
 def fast_head_location(url: str, referer: str | None = None, timeout: int = 6) -> str | None:
@@ -124,7 +124,7 @@ def resolve_hubcloud_direct(hubcloud_url: str, referer: str = "https://vcloud.be
 
 def resolve_fastdl_embed(embed_url: str, referer: str = "https://nexdrive.beer/") -> str | None:
     try:
-        html_text = _http_get_text(embed_url, referer=referer, timeout=8)
+        html_text = _http_get_text(embed_url, referer=referer, timeout=5)
         m = re.search(r'var\s+reurl\s*=\s*["\']([^"\']+)["\']', html_text)
         if m:
             reurl = m.group(1)
@@ -192,14 +192,18 @@ def extract_from_vcloud_fast(vcloud_url: str, referer: str = "https://nexdrive.b
             data["file_title"] = html.unescape(m_title.group(1).strip())
 
         m_atob = re.search(r"atob\(atob\(['\"]([A-Za-z0-9+/=]+)['\"]\)\)", html_vc)
-        if not m_atob:
-            return data
-
-        try:
-            decoded_1 = base64.b64decode(m_atob.group(1)).decode("utf-8")
-            data["token_url"] = base64.b64decode(decoded_1).decode("utf-8")
-        except Exception:
-            return data
+        if m_atob:
+            try:
+                decoded_1 = base64.b64decode(m_atob.group(1)).decode("utf-8")
+                data["token_url"] = base64.b64decode(decoded_1).decode("utf-8")
+            except Exception:
+                return data
+        else:
+            # mcloud.best / similar mirrors use window.location.assign("/id?token=...")
+            m_assign = re.search(r'window\.location\.assign\(["\']([^"\']+\?token=[^"\']+)["\']\)', html_vc)
+            if not m_assign:
+                return data
+            data["token_url"] = urljoin(vcloud_url, m_assign.group(1).strip())
 
         active_sess = cffi_sess if cffi_sess is not None else std_sess
         try:
@@ -231,18 +235,21 @@ def extract_from_vcloud_fast(vcloud_url: str, referer: str = "https://nexdrive.b
     else:
         pxl_matches = re.findall(r'href=["\'](https?://pixeldrain\.(?:dev|com)/u/[^"\']+)["\']', html_tok)
         if pxl_matches:
-            # Prefer real file link if placeholder appears first
-            data["pixeldrain_url"] = pxl_matches[-1].strip()
+            real_px = [p for p in pxl_matches if "negn6f" not in p]
+            data["pixeldrain_url"] = (real_px or pxl_matches)[-1].strip()
 
     m_hub = re.search(r'href=["\'](https?://[^"\']*hubcloud[^"\']+)["\']', html_tok)
     if m_hub:
         data["hubcloud_url"] = m_hub.group(1).strip()
         if "gpdl" in data["hubcloud_url"] or "dl.php" in data["hubcloud_url"]:
             data["google_direct_url"] = data["hubcloud_url"]
-        else:
+        elif not data["fsl_url"]:
             direct = resolve_hubcloud_direct(data["hubcloud_url"], referer=vcloud_url)
             if direct:
                 data["google_direct_url"] = direct
+
+    if not data["google_direct_url"] and data["fsl_url"]:
+        data["google_direct_url"] = data["fsl_url"]
 
     return data
 
@@ -261,7 +268,7 @@ def extract_nexdrive_page(nexdrive_url: str) -> tuple[str, bool, list[dict]]:
     is_series = False
     blocks = []
     current_heading = "Download Links"
-    supported_domains = ("vcloud", "fastdl", "filebee", "filepress", "vegadrive", "hubcloud", "pixeldrain", "gdflix", "hubdrive", "gdtot")
+    supported_domains = ("vcloud", "mcloud", "fastdl", "filebee", "filepress", "vegadrive", "hubcloud", "pixeldrain", "gdflix", "hubdrive", "gdtot")
 
     for el in content.find_all(["h3", "h4", "h5", "p"]):
         txt = el.get_text(strip=True)
@@ -308,7 +315,7 @@ def resolve_episode_block(block: dict, referer: str) -> dict:
     for link_item in links:
         url = link_item["url"]
         low = url.lower()
-        if "vcloud." in low:
+        if "vcloud." in low or "mcloud." in low:
             res["vcloud_url"] = url
             vdata = extract_from_vcloud_fast(url, referer=referer)
             if vdata.get("file_title"):
@@ -380,11 +387,11 @@ def bypass_nexdrive_url(url: str) -> dict:
             "direct_download_url": direct,
         }
 
-    if "vcloud." in target.lower():
+    if "vcloud." in target.lower() or "mcloud." in target.lower():
         item = extract_from_vcloud_fast(target)
         return {
-            "status": "success",
-            "type": "vcloud",
+            "status": "success" if (item.get("google_direct_url") or item.get("fsl_url") or item.get("pixeldrain_url") or item.get("hubcloud_url")) else "not_found",
+            "type": "mcloud" if "mcloud." in target.lower() else "vcloud",
             "title": item.get("file_title"),
             "size": item.get("file_size"),
             "vcloud_url": target,
