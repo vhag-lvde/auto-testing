@@ -14,6 +14,13 @@ import re
 import html
 import base64
 from bms_extractor import DEFAULT_CITY, fetch_bookmyshow
+from hdhub4u_extractor import (
+    bypass_hdhub4u_url,
+    extract_hdhub4u_candidate_urls,
+    extract_hdhub4u_links,
+    fetch_hdhub4u,
+    search_hdhub4u,
+)
 from nexdrive_bypasser import (
     extract_from_vcloud_fast,
     extract_nexdrive_page,
@@ -115,9 +122,16 @@ def home():
         </div>
 
         <div class="endpoint">
-            <h3>4. NexDrive / V-Cloud / HubCloud Bypasser</h3>
+            <h3>4. HDHub4u Search, Extractor &amp; Bypasser</h3>
+            <code>GET /hdhub4u/search?q=&lt;query&gt;</code> &nbsp;|&nbsp; <code>GET /hdhub4u?q=&lt;query&gt;</code> &nbsp;|&nbsp; <code>GET /hdhub4u/bypass?url=&lt;url&gt;</code>
+            <p>Searches HDHub4u, extracts post links, and bypasses HubCDN, HubDrive, HubCloud, GreenMotors, and HBLinks.</p>
+            <p><b>Example Search:</b> <a href="/hdhub4u/search?q=john+wick" target="_blank">Test /hdhub4u/search endpoint</a></p>
+        </div>
+
+        <div class="endpoint">
+            <h3>5. NexDrive / V-Cloud / HubCloud / HDHub4u Bypasser</h3>
             <code>GET /bypass?url=&lt;url&gt;</code>
-            <p>Bypasses NexDrive (Single movies &amp; Series all episodes), V-Cloud, FastDL, or HubCloud, returning the direct Google CDN video download link and mirrors.</p>
+            <p>Bypasses NexDrive, V-Cloud, FastDL, HubCloud, HubDrive, HubCDN, GreenMotors, and HBLinks to direct download URLs.</p>
         </div>
     </body>
     </html>
@@ -181,6 +195,133 @@ def search_vegamovies_endpoint(
         "top_match": data["results"][0],
         "results": data["results"],
     }
+
+
+@app.get("/hdhub4u/search")
+def search_hdhub4u_endpoint(
+    q: str = Query(..., description="Movie or series search query on HDHub4u"),
+    page: int = Query(default=1, ge=1, description="Search page number"),
+    extract_top: bool = Query(default=False, description="Also extract download links for top match"),
+):
+    """
+    Searches HDHub4u for `q` and returns matching posts (and optionally top match download links).
+    """
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Missing 'q' query parameter.")
+
+    try:
+        if extract_top:
+            data = fetch_hdhub4u(query=query, page=page, extract_top=True)
+            if not data["found"]:
+                raise HTTPException(status_code=404, detail="No matching HDHub4u posts found.")
+            return {
+                "status": "success",
+                "source": "hdhub4u",
+                "query": query,
+                "page": page,
+                "total_found": data["total_found"],
+                "base_url": data["base_url"],
+                "title": data["title"],
+                "top_match": data["top_match"],
+                "qualities_available": data["qualities_available"],
+                "total_links": data["total_links"],
+                "links": data["links"],
+                "results": data["matches"],
+            }
+
+        data = search_hdhub4u(query=query, page=page)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"HDHub4u search failed: {str(e)}")
+
+    if not data["results"]:
+        raise HTTPException(status_code=404, detail="No matching HDHub4u posts found.")
+
+    return {
+        "status": "success",
+        "source": "hdhub4u",
+        "query": query,
+        "page": data["page"],
+        "total_found": data["found"],
+        "base_url": data["base_url"],
+        "top_match": data["results"][0],
+        "results": data["results"],
+    }
+
+
+@app.get("/hdhub4u")
+def get_hdhub4u(
+    url: str | None = Query(default=None, description="HDHub4u post URL"),
+    q: str | None = Query(default=None, description="Optional search query on HDHub4u"),
+):
+    """
+    Extract quality-grouped download links from an HDHub4u post URL,
+    or search HDHub4u by `q` and extract the top match's links.
+    """
+    if not url and not q:
+        raise HTTPException(status_code=400, detail="Provide either 'url' or 'q' query parameter.")
+
+    if q and not url:
+        data = fetch_hdhub4u(query=q.strip(), extract_top=True)
+        if not data["found"]:
+            raise HTTPException(status_code=404, detail="No matching HDHub4u posts found.")
+        top = data["top_match"] or {}
+        return {
+            "status": "success",
+            "source": "hdhub4u",
+            "query": q.strip(),
+            "title": data["title"],
+            "url": top.get("url"),
+            "total_found": data["total_found"],
+            "total_links": data["total_links"],
+            "qualities_available": data["qualities_available"],
+            "results": data["links"],
+            "matches": data["matches"],
+        }
+
+    try:
+        page_title, results = extract_hdhub4u_links(url.strip())
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to fetch HDHub4u page: {str(e)}")
+
+    qualities_seen = []
+    batch_zip = []
+    for r in results:
+        qual = r["quality"]
+        if qual not in qualities_seen and qual != "Other":
+            qualities_seen.append(qual)
+        if r["type"] == "batch_zip":
+            batch_zip.append(r)
+
+    return {
+        "status": "success",
+        "source": "hdhub4u",
+        "title": page_title,
+        "url": url,
+        "total_links": len(results),
+        "qualities_available": qualities_seen,
+        "results": results,
+        "batch_zip_links": batch_zip,
+    }
+
+
+@app.get("/hdhub4u/bypass")
+def bypass_hdhub4u_endpoint(
+    url: str = Query(..., description="HubCDN, HubDrive, HubCloud, GreenMotors, GadgetsWeb, or HBLinks URL"),
+):
+    """
+    Bypasses HDHub4u redirectors and hosters to extract direct download links.
+    """
+    if not url or not url.strip():
+        raise HTTPException(status_code=400, detail="Missing 'url' query parameter.")
+
+    res = bypass_hdhub4u_url(url.strip())
+    res["candidate_urls"] = extract_hdhub4u_candidate_urls(res)
+    if res.get("status") == "error":
+        raise HTTPException(status_code=502, detail=res.get("error") or "HDHub4u bypass failed.")
+    return res
 
 
 @app.get("/1tamilmv")
@@ -279,8 +420,17 @@ def bypass_link(url: str = Query(..., description="NexDrive, V-Cloud, FastDL, or
 
     target = url.strip()
 
+    # Case 0: HDHub4u intermediate / drive / hubcdn / gamerxyt URLs
+    low_target = target.lower()
+    if any(dom in low_target for dom in ("hubcdn.", "hubdrive.", "greenmotors.", "gadgetsweb.", "hblinks.", "cryptoinsights.", "gamerxyt.")) or (
+        "hubcloud." in low_target and ("/drive/" in low_target or "hubcloud.php" in low_target)
+    ):
+        res = bypass_hdhub4u_url(target)
+        res["candidate_urls"] = extract_hdhub4u_candidate_urls(res)
+        return res
+
     # Case 1: Direct HubCloud URL
-    if "hubcloud." in target:
+    if "hubcloud." in low_target:
         direct = resolve_hubcloud_direct(target)
         return {
             "status": "success",
@@ -291,7 +441,7 @@ def bypass_link(url: str = Query(..., description="NexDrive, V-Cloud, FastDL, or
         }
 
     # Case 2: Direct FastDL Embed
-    elif "fastdl." in target and "embed.php" in target:
+    elif "fastdl." in low_target and "embed" in low_target:
         direct = resolve_fastdl_embed(target)
         return {
             "status": "success",
