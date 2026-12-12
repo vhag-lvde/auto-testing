@@ -31,6 +31,11 @@ except ImportError:
     CurlOpt = None
     _cffi_requests = None
 
+try:
+    import cloudscraper
+except ImportError:
+    cloudscraper = None
+
 from nexdrive_bypasser import fast_head_location, resolve_hubcloud_direct
 
 DEFAULT_HDHUB4U_URL = os.getenv("HDHUB4U_BASE_URL", "https://new18.hdhub4u.cl").rstrip("/")
@@ -83,19 +88,25 @@ _IGNORE_DOMAINS = (
 )
 
 
-def _create_session(custom_dns: bool = False):
+def _create_session(custom_dns: bool = False, impersonate: str = "chrome"):
+    proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
     if _cffi_requests is not None:
-        sess = _cffi_requests.Session(impersonate="chrome")
+        sess = _cffi_requests.Session(impersonate=impersonate)
+        if proxy_url:
+            sess.proxies = {"http": proxy_url, "https": proxy_url}
         if custom_dns and CurlOpt is not None:
             try:
                 sess.curl.setopt(CurlOpt.IPRESOLVE, 1)
                 sess.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
             except Exception:
                 pass
-        sess.headers.update(DEFAULT_HEADERS)
+        # Keep curl_cffi's matching impersonated User-Agent & sec-ch-ua intact
+        sess.headers.update({"Accept-Language": "en-US,en;q=0.9,hi;q=0.8"})
         return sess
 
     sess = _stdlib_requests.Session()
+    if proxy_url:
+        sess.proxies = {"http": proxy_url, "https": proxy_url}
     sess.headers.update(DEFAULT_HEADERS)
     return sess
 
@@ -382,31 +393,55 @@ def _decode_s_o_payload(encoded: str) -> str | None:
 
 def _safe_bypass_get(url: str, referer: str | None = None, timeout: int = 12):
     """
-    Use standard `requests` first (fast, pure Python, thread-safe inside FastAPI workers),
-    falling back to `curl_cffi` only if `requests` is blocked or fails.
+    Fetch bypasser/hoster pages safely across local and cloud (Koyeb/Render/Heroku) IPs:
+    1. Standard `requests` (fast, pure Python, thread-safe)
+    2. `cloudscraper` (handles Cloudflare JS challenges without breaking TLS headers)
+    3. `curl_cffi` with matching native impersonation profiles (no UA mismatch)
+    Supports optional `PROXY_URL` env var if datacenter IPs are blocked by WAF.
     """
-    headers = dict(DEFAULT_HEADERS)
+    proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    std_headers = dict(DEFAULT_HEADERS)
     if referer:
-        headers["Referer"] = referer
+        std_headers["Referer"] = referer
+
+    last_err = None
 
     try:
-        r = _stdlib_requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        r = _stdlib_requests.get(url, headers=std_headers, proxies=proxies, timeout=timeout, allow_redirects=True)
         if r.status_code < 400:
             return r
-    except Exception:
-        pass
+        last_err = f"HTTP {r.status_code} at {url}"
+    except Exception as exc:
+        last_err = f"{type(exc).__name__} at {url}: {exc}"
 
-    for custom_dns in (False, True):
-        sess = _create_session(custom_dns=custom_dns)
+    if cloudscraper is not None:
         try:
-            r = sess.get(url, headers=headers, timeout=timeout, allow_redirects=True)
-            r.raise_for_status()
-            return r
-        except Exception:
-            if custom_dns:
-                raise
+            scraper = cloudscraper.create_scraper()
+            if proxies:
+                scraper.proxies.update(proxies)
+            cs_headers = {"Referer": referer} if referer else {}
+            r = scraper.get(url, headers=cs_headers, timeout=timeout, allow_redirects=True)
+            if r.status_code < 400:
+                return r
+            last_err = f"Cloudscraper HTTP {r.status_code} at {url}"
+        except Exception as exc:
+            last_err = f"Cloudscraper {type(exc).__name__} at {url}: {exc}"
+
+    cffi_headers = {"Referer": referer} if referer else {}
+    for imp, custom_dns in (("chrome", False), ("chrome124", False), ("safari17_0", False), ("chrome", True)):
+        sess = _create_session(custom_dns=custom_dns, impersonate=imp)
+        try:
+            r = sess.get(url, headers=cffi_headers, timeout=timeout, allow_redirects=True)
+            if r.status_code < 400:
+                return r
+            last_err = f"HTTP {r.status_code} ({imp}) at {url}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__} ({imp}) at {url}: {exc}"
         finally:
             sess.close()
+
+    raise RuntimeError(last_err or f"Failed to fetch {url}")
 
 
 def _resolve_hubcdn(url: str, referer: str | None = None) -> dict:
