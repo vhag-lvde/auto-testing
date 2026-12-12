@@ -59,7 +59,7 @@ ARCHIVE_EXTENSIONS = {".zip", ".rar", ".7z"}
 ALLOWED_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | ARCHIVE_EXTENSIONS
 
 _TRACKERS_CACHE: str | None = None
-_NEXDRIVE_DOMAINS = ("nexdrive.", "mobilejsr.", "vcloud.", "hubcloud.", "fastdl.")
+_NEXDRIVE_DOMAINS = ("nexdrive.", "mobilejsr.", "vcloud.", "mcloud.", "hubcloud.", "fastdl.")
 
 
 @dataclass
