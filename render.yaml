@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: vegamovies-bot-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: NO_RESULT_CHANNEL_ID
+        sync: false
+      - key: FILE_CHANNEL_ID
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: DEFAULT_CITY
+        value: bengaluru
+      - key: IN_MEMORY_SESSION
+        value: "true"
+      - key: PREFERRED_QUALITY
+        value: "1080p,720p,480p,2160p,4k"
+      - key: AUTO_PROCESS_NO_RESULTS
+        value: "true"

@@ -1,0 +1,363 @@
+"""
+VegaMovies & NexDrive Bypasser API
+===================================
+Deployable on Vercel and Heroku.
+
+Endpoints:
+    GET /movie?url=<vegamovies_url>
+    GET /bypass?url=<nexdrive_or_vcloud_or_hubcloud_url>
+"""
+
+import sys
+import os
+import re
+import html
+import base64
+from bms_extractor import DEFAULT_CITY, fetch_bookmyshow
+from nexdrive_bypasser import (
+    extract_from_vcloud_fast,
+    extract_nexdrive_page,
+    fast_head_location,
+    resolve_episode_block,
+    resolve_fastdl_embed,
+    resolve_hubcloud_direct,
+)
+from tamilmv_extractor import fetch_1tamilmv
+from vegamovie import extract_download_links, fetch_vegamovies, search_vegamovies
+from concurrent.futures import ThreadPoolExecutor
+from fastapi import FastAPI, Query, HTTPException
+from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI(
+    title="VegaMovies & NexDrive Bypasser API",
+    description="Extracts download links from VegaMovies, NexDrive, V-Cloud, and HubCloud directly to raw Google Video CDN links.",
+    version="1.0.0"
+)
+
+# Enable CORS for all origins
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+def detect_quality(text):
+    t = text.lower()
+    if "2160p" in t or "4k" in t:
+        return "2160p 4K"
+    elif "1080p" in t:
+        return "1080p"
+    elif "720p" in t:
+        return "720p"
+    elif "480p" in t:
+        return "480p"
+    return "Other"
+
+
+def extract_vegamovies_page(url):
+    """
+    Extract download links grouped by quality from a VegaMovies page.
+    Delegates to vegamovie.extract_download_links (uses curl_cffi with fallback).
+    """
+    try:
+        return extract_download_links(url)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to fetch VegaMovies page: {str(e)}")
+
+
+# ================= ROUTES =================
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>VegaMovies & NexDrive API</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 20px; line-height: 1.6; background: #0f172a; color: #e2e8f0; }
+            h1 { color: #38bdf8; border-bottom: 2px solid #334155; padding-bottom: 12px; }
+            h2 { color: #818cf8; margin-top: 30px; }
+            code { background: #1e293b; color: #38bdf8; padding: 3px 8px; border-radius: 4px; font-size: 14px; }
+            pre { background: #1e293b; padding: 15px; border-radius: 8px; overflow-x: auto; border: 1px solid #334155; }
+            .endpoint { background: #1e293b; padding: 15px 20px; border-radius: 8px; margin-bottom: 15px; border-left: 4px solid #38bdf8; }
+            a { color: #38bdf8; text-decoration: none; }
+            a:hover { text-decoration: underline; }
+        </style>
+    </head>
+    <body>
+        <h1>⚡ VegaMovies & NexDrive Bypasser API</h1>
+        <p>Ultra-fast serverless API for extracting direct video download links from VegaMovies, NexDrive, V-Cloud, and HubCloud.</p>
+        
+        <h2>Available Endpoints:</h2>
+
+        <div class="endpoint">
+            <h3>1. VegaMovies Search &amp; Post Extractor</h3>
+            <code>GET /vegamovies/search?q=&lt;query&gt;</code> &nbsp;|&nbsp; <code>GET /movie?url=&lt;vegamovies_url&gt;</code>
+            <p>Searches VegaMovies for movies/series and extracts download links grouped by quality.</p>
+            <p><b>Example Search:</b> <a href="/vegamovies/search?q=john+wick" target="_blank">Test /vegamovies/search endpoint</a></p>
+        </div>
+
+        <div class="endpoint">
+            <h3>2. 1TamilMV Search &amp; Magnet Extractor</h3>
+            <code>GET /1tamilmv?q=&lt;query&gt;</code>
+            <p>Searches 1TamilMV and extracts quality-wise magnet links.</p>
+        </div>
+
+        <div class="endpoint">
+            <h3>3. BookMyShow Info &amp; Poster</h3>
+            <code>GET /bms?q=&lt;movie_name&gt;</code>
+            <p>Fetches movie metadata and xxlarge/xlarge poster URLs from BookMyShow.</p>
+        </div>
+
+        <div class="endpoint">
+            <h3>4. NexDrive / V-Cloud / HubCloud Bypasser</h3>
+            <code>GET /bypass?url=&lt;url&gt;</code>
+            <p>Bypasses NexDrive (Single movies &amp; Series all episodes), V-Cloud, FastDL, or HubCloud, returning the direct Google CDN video download link and mirrors.</p>
+        </div>
+    </body>
+    </html>
+    """
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
+
+
+@app.get("/vegamovies/search")
+def search_vegamovies_endpoint(
+    q: str = Query(..., description="Movie or series search query on VegaMovies"),
+    page: int = Query(default=1, ge=1, description="Search page number"),
+    extract_top: bool = Query(default=False, description="Also extract download links for top match"),
+):
+    """
+    Searches VegaMovies for `q` and returns matching posts (and optionally top match download links).
+    """
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Missing 'q' query parameter.")
+
+    try:
+        if extract_top:
+            data = fetch_vegamovies(query=query, page=page, extract_top=True)
+            if not data["found"]:
+                raise HTTPException(status_code=404, detail="No matching VegaMovies posts found.")
+            return {
+                "status": "success",
+                "source": "vegamovies",
+                "query": query,
+                "page": page,
+                "total_found": data["total_found"],
+                "base_url": data["base_url"],
+                "title": data["title"],
+                "top_match": data["top_match"],
+                "qualities_available": data["qualities_available"],
+                "total_links": data["total_links"],
+                "links": data["links"],
+                "results": data["matches"],
+            }
+
+        data = search_vegamovies(query=query, page=page)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"VegaMovies search failed: {str(e)}")
+
+    if not data["results"]:
+        raise HTTPException(status_code=404, detail="No matching VegaMovies posts found.")
+
+    return {
+        "status": "success",
+        "source": "vegamovies",
+        "query": query,
+        "page": data["page"],
+        "total_found": data["found"],
+        "base_url": data["base_url"],
+        "top_match": data["results"][0],
+        "results": data["results"],
+    }
+
+
+@app.get("/1tamilmv")
+def get_1tamilmv(
+    q: str = Query(..., description="Search query for 1TamilMV (e.g., scene)"),
+    tag: str | None = Query(default=None, description="Optional tag filter on search results")
+):
+    """
+    Searches 1TamilMV for `q` (optionally filtered by `tag`), picks the top matching topic,
+    and returns quality-wise skyblue-button magnet links.
+    """
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Missing 'q' query parameter.")
+
+    try:
+        data = fetch_1tamilmv(query=query, tag=tag)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"1TamilMV fetch failed: {str(e)}")
+
+    if not data["found"] or not data["qualities"]:
+        raise HTTPException(status_code=404, detail="No matching topic or skyblue magnet links found.")
+
+    return {
+        "status": "success",
+        "source": "1tamilmv",
+        "query": query,
+        "tag": tag,
+        "title": data["title"],
+        "top_match": data["top_match"],
+        "total_qualities": len(data["qualities"]),
+        "qualities": data["qualities"],
+        "other_matches": data["matches"][1:],
+    }
+    
+@app.get("/movie")
+def get_movie(
+    url: str | None = Query(default=None, description="VegaMovies page URL"),
+    q: str | None = Query(default=None, description="Optional movie search query on VegaMovies"),
+):
+    """
+    Extract all qualities and download links from a VegaMovies page URL,
+    or search VegaMovies by `q` and extract the top match's links.
+    """
+    if not url and not q:
+        raise HTTPException(status_code=400, detail="Provide either 'url' or 'q' query parameter.")
+
+    if q and not url:
+        data = fetch_vegamovies(query=q.strip(), extract_top=True)
+        if not data["found"]:
+            raise HTTPException(status_code=404, detail="No matching VegaMovies posts found.")
+        top = data["top_match"] or {}
+        return {
+            "status": "success",
+            "query": q.strip(),
+            "title": data["title"],
+            "url": top.get("url"),
+            "total_found": data["total_found"],
+            "total_links": data["total_links"],
+            "qualities_available": data["qualities_available"],
+            "results": data["links"],
+            "matches": data["matches"],
+        }
+
+    page_title, results = extract_vegamovies_page(url)
+
+    batch_zip = []
+    qualities_seen = []
+
+    for r in results:
+        q = r["quality"]
+        if q not in qualities_seen and q != "Other":
+            qualities_seen.append(q)
+
+        if r["type"] == "batch_zip":
+            batch_zip.append(r)
+
+    return {
+        "status": "success",
+        "title": page_title,
+        "url": url,
+        "total_links": len(results),
+        "qualities_available": qualities_seen,
+        "results": results,
+        "batch_zip_links": batch_zip
+    }
+
+@app.get("/bypass")
+def bypass_link(url: str = Query(..., description="NexDrive, V-Cloud, FastDL, or HubCloud URL")):
+    """
+    Bypasses download protections to extract direct Google Video CDN links.
+    Supports single movies as well as entire series with all episodes.
+    """
+    if not url:
+        raise HTTPException(status_code=400, detail="Missing 'url' query parameter.")
+
+    target = url.strip()
+
+    # Case 1: Direct HubCloud URL
+    if "hubcloud." in target:
+        direct = resolve_hubcloud_direct(target)
+        return {
+            "status": "success",
+            "type": "hubcloud",
+            "title": "HubCloud 10Gbps Direct Link",
+            "url": target,
+            "direct_download_url": direct
+        }
+
+    # Case 2: Direct FastDL Embed
+    elif "fastdl." in target and "embed.php" in target:
+        direct = resolve_fastdl_embed(target)
+        return {
+            "status": "success",
+            "type": "fastdl_embed",
+            "url": target,
+            "direct_download_url": direct
+        }
+
+    # Case 3: Direct V-Cloud URL
+    elif "vcloud." in target:
+        item = extract_from_vcloud_fast(target)
+        return {
+            "status": "success",
+            "type": "vcloud",
+            "title": item.get("file_title"),
+            "size": item.get("file_size"),
+            "vcloud_url": target,
+            "direct_download_url": item.get("google_direct_url"),
+            "mirrors": {
+                "fsl_r2": item.get("fsl_url"),
+                "pixeldrain": item.get("pixeldrain_url"),
+                "hubcloud": item.get("hubcloud_url")
+            }
+        }
+
+    # Case 4: NexDrive page (Movie or Series)
+    elif "nexdrive." in target:
+        page_title, is_series, blocks = extract_nexdrive_page(target)
+        if not blocks:
+            raise HTTPException(status_code=404, detail="No supported download links found on this Nexdrive page.")
+
+        # Resolve all blocks in parallel
+        max_workers = min(12, len(blocks)) if len(blocks) > 1 else 1
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            resolved = list(executor.map(lambda b: resolve_episode_block(b, target), blocks))
+
+        return {
+            "status": "success",
+            "type": "series" if is_series else "movie",
+            "title": page_title,
+            "url": target,
+            "is_series": is_series,
+            "total_items": len(resolved),
+            "episodes": resolved
+        }
+
+    else:
+        # Fallback generic scrape
+        page_title, is_series, blocks = extract_nexdrive_page(target)
+        if blocks:
+            with ThreadPoolExecutor(max_workers=min(8, len(blocks))) as executor:
+                resolved = list(executor.map(lambda b: resolve_episode_block(b, target), blocks))
+            return {
+                "status": "success",
+                "title": page_title,
+                "url": target,
+                "total_items": len(resolved),
+                "episodes": resolved
+            }
+        raise HTTPException(status_code=400, detail="Unsupported domain or format.")
+
+@app.get("/bms")
+def bms_endpoint(
+    url: str | None = Query(default=None, description="Direct BookMyShow movie URL"),
+    q: str | None = Query(default=None, description="Movie name to search on BookMyShow"),
+    city: str = Query(default=DEFAULT_CITY, description="City slug, e.g. bengaluru, mumbai"),
+    only_movies: bool = Query(default=True, description="Return only movie results"),
+):
+    return fetch_bookmyshow(url=url, query=q, city=city, only_movies=only_movies)

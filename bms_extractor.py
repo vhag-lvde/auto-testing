@@ -1,0 +1,370 @@
+import json
+import re
+from urllib.parse import quote_plus
+from bs4 import BeautifulSoup
+from curl_cffi import CurlOpt, requests
+
+
+DEFAULT_CITY = "bengaluru"
+SEARCH_API_URL = "https://in.bookmyshow.com/api/v1/search/dynamic"
+MOVIE_CODE_RE = re.compile(r"/(ET\d+|[a-z0-9]+)$", re.IGNORECASE)
+XXLARGE_RE = re.compile(
+    r"https?://assets-in\.bmscdn\.com/iedb/movies/images/mobile/listing/xxlarge/[^\s\"')]+",
+    re.IGNORECASE,
+)
+XLARGE_RE = re.compile(
+    r"https?://assets-in\.bmscdn\.com/iedb/movies/images/mobile/thumbnail/xlarge/[^\s\"')]+",
+    re.IGNORECASE,
+)
+
+
+def _create_session() -> requests.Session:
+    session = requests.Session(impersonate="chrome")
+    try:
+        session.curl.setopt(CurlOpt.IPRESOLVE, 1)
+        session.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
+    except Exception:
+        pass
+    session.headers.update(
+        {
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+            "Referer": "https://in.bookmyshow.com/",
+        }
+    )
+    return session
+
+
+def _clean_text(value: str | None) -> str | None:
+    if not value:
+        return None
+    cleaned = re.sub(r"\s+", " ", value).strip()
+    return cleaned or None
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return slug or "movie"
+
+
+def search_bookmyshow_api(
+    session: requests.Session,
+    query: str,
+    city: str = DEFAULT_CITY,
+    only_movies: bool = True,
+) -> list[dict]:
+    params = {
+        "q": query.strip(),
+        "instant": "false",
+        "firstLoad": "false",
+    }
+    resp = session.get(SEARCH_API_URL, params=params, timeout=20)
+    resp.raise_for_status()
+    payload = resp.json()
+
+    widgets = (payload.get("data") or {}).get("widgets") or {}
+    results_widget = widgets.get("search-vi-v2-results") or {}
+    cards = (
+        (((results_widget.get("data") or {}).get("cards") or {}).get("data"))
+        or []
+    )
+
+    city_slug = city.strip().lower().replace(" ", "-") or DEFAULT_CITY
+    parsed_items = []
+
+# --- NEW CODE START (strictly movies only when only_movies=True) ---
+    for card in cards:
+        if card.get("layoutId") != "search-vi-v2-card":
+            continue
+        item = card.get("data") or {}
+        cta = item.get("cta") or {}
+        analytics = cta.get("analytics") or item.get("analytics") or {}
+
+        item_type = (analytics.get("type") or "").lower()
+        item_product = (analytics.get("product") or "").lower()
+        raw_url = (cta.get("url") or "").strip()
+        icon_url = (item.get("result-icon-recent") or "").lower()
+
+        is_movie = (
+            item_type == "movies"
+            or item_product == "movies"
+            or "/movies/" in raw_url.lower()
+            or "search-movies-icon" in icon_url
+        )
+
+        if only_movies and not is_movie:
+            continue
+
+        title = _clean_text(item.get("result-title") or analytics.get("title"))
+        raw_url = cta.get("url")
+        code = item.get("identifier") or analytics.get("entity_code")
+
+        if not raw_url and code:
+            raw_url = f"https://in.bookmyshow.com/movies/{_slugify(title or '')}/{code}"
+
+        # Construct city-specific movie URL if possible, keep raw_url as fallback
+        city_url = None
+        if raw_url and "/movies/" in raw_url:
+            code_match = MOVIE_CODE_RE.search(raw_url.rstrip("/"))
+            code_part = code_match.group(1) if code_match else code
+            if code_part:
+                slug_part = _slugify(title or "")
+                city_url = f"https://in.bookmyshow.com/movies/{city_slug}/{slug_part}/{code_part}"
+
+        parsed_items.append(
+            {
+                "id": code,
+                "title": title,
+                "type": item_type or "unknown",
+                "status": analytics.get("metadata", {}).get("content_status")
+                or ("unavailable" if item.get("result-tag") else "available"),
+                "language": _clean_text(item.get("result-language")),
+                "context": _clean_text(item.get("result-context")),
+                "search_poster": item.get("result-poster-url"),
+                "url": raw_url,
+                "city_url": city_url,
+                "position": analytics.get("display_position"),
+            }
+        )
+
+    return parsed_items
+
+
+def _extract_from_html(html: str, page_url: str) -> dict:
+    soup = BeautifulSoup(html, "html.parser")
+
+    banner_url = None
+    banner_match = XXLARGE_RE.search(html)
+    if banner_match:
+        banner_url = banner_match.group(0).rstrip(")")
+
+    poster_url = None
+    poster_match = XLARGE_RE.search(html)
+    if poster_match:
+        poster_url = poster_match.group(0).rstrip(")")
+
+    if not poster_url:
+        for img in soup.find_all("img"):
+            src = img.get("src") or img.get("data-src") or ""
+            if "assets-in.bmscdn.com/iedb/movies/images/" in src:
+                poster_url = src
+                break
+
+    title = None
+    h1 = soup.find("h1")
+    if h1:
+        title = _clean_text(h1.get_text(" ", strip=True))
+    if not title and soup.title:
+        title = _clean_text(soup.title.get_text(" ", strip=True))
+
+    full_text = soup.get_text(" ", strip=True)
+
+    rating = None
+    rating_match = re.search(r"\b(\d+(?:\.\d+)?/10)\b", full_text)
+    if rating_match:
+        rating = rating_match.group(1)
+
+    votes = None
+    votes_match = re.search(
+        r"\((\d+(?:\.\d+)?[KMB]?\+?\s*Votes?)\)", full_text, re.IGNORECASE
+    )
+    if votes_match:
+        votes = _clean_text(votes_match.group(1))
+
+    duration = None
+    dur_match = re.search(r"\b\d+h\s*\d+m\b", full_text)
+    if dur_match:
+        duration = _clean_text(dur_match.group(0))
+
+# --- NEW CODE START (Clean genres, formats, languages & certificate from hero section only) ---
+    # Scope metadata extraction to the top hero <section> containing <h1>
+    hero_section = h1.find_parent("section") if h1 else None
+    hero_text = hero_section.get_text(" ", strip=True) if hero_section else full_text
+
+    certificate = None
+    cert_match = re.search(r"\b(UA\s*\d+\+|UA|U|A|S)\b", hero_text)
+    if cert_match:
+        certificate = _clean_text(cert_match.group(0))
+
+    release_date = None
+    date_match = re.search(
+        r"\b\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*,?\s+\d{4}\b",
+        hero_text,
+        re.IGNORECASE,
+    )
+    if date_match:
+        release_date = _clean_text(date_match.group(0))
+
+    genres = []
+    formats = []
+    languages = []
+
+    search_scope = hero_section if hero_section else soup
+    for a in search_scope.find_all("a", href=True):
+        href = a["href"]
+        label = _clean_text(a.get_text(" ", strip=True))
+        if not label or "movies in " in label.lower() or label.lower().endswith(" movies"):
+            continue
+        if "/explore/" in href and "-movies-" in href:
+            lower_href = href.lower()
+            if any(
+                k in lower_href
+                for k in ["2d-", "3d-", "imax", "4dx", "epiq", "dolby", "hdr"]
+            ):
+                if label not in formats:
+                    formats.append(label)
+            elif any(
+                lang in lower_href
+                for lang in [
+                    "tamil-",
+                    "telugu-",
+                    "hindi-",
+                    "malayalam-",
+                    "kannada-",
+                    "english-",
+                    "marathi-",
+                    "punjabi-",
+                    "bengali-",
+                ]
+            ):
+                if label not in languages:
+                    languages.append(label)
+            else:
+                if label not in genres:
+                    genres.append(label)
+
+    json_ld_description = None
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw = script.string or script.get_text() or ""
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if isinstance(item, dict):
+                if not title and item.get("name"):
+                    title = _clean_text(str(item["name"]))
+                if not poster_url and item.get("image"):
+                    img_val = item["image"]
+                    if isinstance(img_val, list) and img_val:
+                        poster_url = img_val[0]
+                    elif isinstance(img_val, str):
+                        poster_url = img_val
+                if item.get("description"):
+                    json_ld_description = _clean_text(str(item["description"]))
+
+    return {
+        "url": page_url,
+        "title": title,
+        "banner_xxlarge": banner_url,
+        "poster_xlarge": poster_url,
+        "rating": rating,
+        "votes": votes,
+        "duration": duration,
+        "certificate": certificate,
+        "release_date": release_date,
+        "genres": genres,
+        "formats": formats,
+        "languages": languages,
+        "description": json_ld_description,
+    }
+
+
+def _fetch_html_with_headers(session: requests.Session, url: str) -> tuple[int, str, str]:
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+        "Referer": "https://in.bookmyshow.com/",
+    }
+    resp = session.get(url, headers=headers, timeout=20, allow_redirects=True)
+    return resp.status_code, resp.text, str(resp.url)
+
+
+def fetch_bookmyshow(
+    url: str | None = None,
+    query: str | None = None,
+    city: str = DEFAULT_CITY,
+    only_movies: bool = True,
+) -> dict:
+    if not url and not query:
+        return {
+            "status": "error",
+            "source": "bookmyshow",
+            "message": "Provide either 'url' or 'q' (movie name).",
+        }
+
+    session = _create_session()
+
+    try:
+        matches = []
+        urls_to_try = []
+
+        if url:
+            urls_to_try.append(url.strip())
+        elif query:
+            matches = search_bookmyshow_api(
+                session=session,
+                query=query,
+                city=city,
+                only_movies=only_movies,
+            )
+            if not matches:
+                return {
+                    "status": "not_found",
+                    "source": "bookmyshow",
+                    "query": query,
+                    "city": city,
+                    "message": "No matching results found in BookMyShow search API.",
+                }
+
+            top = matches[0]
+            if top.get("city_url"):
+                urls_to_try.append(top["city_url"])
+            if top.get("url") and top["url"] not in urls_to_try:
+                urls_to_try.append(top["url"])
+
+        last_status = None
+        last_url = None
+        details = None
+
+        for candidate in urls_to_try:
+            status_code, html_text, final_url = _fetch_html_with_headers(session, candidate)
+            last_status = status_code
+            last_url = final_url
+            if status_code == 200:
+                details = _extract_from_html(html_text, final_url)
+                if details.get("banner_xxlarge") or details.get("poster_xlarge") or details.get("title"):
+                    break
+
+        if details is None:
+            return {
+                "status": "error",
+                "source": "bookmyshow",
+                "url": last_url,
+                "http_status": last_status,
+                "matches": matches,
+                "message": f"Failed to fetch movie page (HTTP {last_status}).",
+            }
+
+        # Fallback poster from search API if xxlarge/xlarge wasn't in HTML
+        if not details.get("poster_xlarge") and matches and matches[0].get("search_poster"):
+            details["poster_fallback"] = matches[0]["search_poster"]
+
+        return {
+            "status": "success",
+            "source": "bookmyshow",
+            "query": query,
+            "city": city if query else None,
+            "data": details,
+            "matches": matches,
+        }
+
+    except Exception as exc:
+        return {
+            "status": "error",
+            "source": "bookmyshow",
+            "url": url,
+            "query": query,
+            "message": str(exc),
+        }
