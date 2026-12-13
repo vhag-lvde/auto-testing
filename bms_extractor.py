@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from urllib.parse import quote_plus
 from bs4 import BeautifulSoup
@@ -18,6 +19,12 @@ XLARGE_RE = re.compile(
 )
 
 
+BANNER_IMAGE_URL_RE = re.compile(
+    r'"bannerImageUrl"\s*:\s*"([^"]+)"',
+    re.IGNORECASE,
+)
+
+
 def _create_session() -> requests.Session:
     session = requests.Session(impersonate="chrome")
     try:
@@ -25,6 +32,9 @@ def _create_session() -> requests.Session:
         session.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
     except Exception:
         pass
+    proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
+    if proxy_url:
+        session.proxies = {"http": proxy_url, "https": proxy_url}
     session.headers.update(
         {
             "Accept": "application/json, text/plain, */*",
@@ -134,9 +144,15 @@ def _extract_from_html(html: str, page_url: str) -> dict:
     soup = BeautifulSoup(html, "html.parser")
 
     banner_url = None
-    banner_match = XXLARGE_RE.search(html)
-    if banner_match:
-        banner_url = banner_match.group(0).rstrip(")")
+    banner_json_match = BANNER_IMAGE_URL_RE.search(html)
+    if banner_json_match:
+        candidate_banner = banner_json_match.group(1).replace("\\/", "/").strip()
+        if candidate_banner.startswith("http"):
+            banner_url = candidate_banner
+    if not banner_url:
+        banner_match = XXLARGE_RE.search(html)
+        if banner_match:
+            banner_url = banner_match.group(0).rstrip(")")
 
     poster_url = None
     poster_match = XLARGE_RE.search(html)
