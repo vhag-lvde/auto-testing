@@ -15,7 +15,7 @@ import sys
 import uvicorn
 
 from api.index import app as fastapi_app
-from bot.client import create_bot_client, create_premium_client
+from bot.client import create_bot_client, create_extra_upload_clients, create_premium_client
 from bot.config import BotConfig, load_config
 
 logging.basicConfig(
@@ -28,20 +28,20 @@ logger = logging.getLogger("vegamovies.main")
 async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = True) -> None:
     bot_client = None
     bot_started = False
-    premium_client = None
-    premium_started = False
+    extra_started_clients = []
 
     if run_bot:
         if config.is_configured:
             if config.premium_session_string:
-                premium_client = create_premium_client(config)
-                if premium_client is not None:
+                p_client = create_premium_client(config)
+                if p_client is not None:
                     try:
                         logger.info("Starting Telegram Premium uploader session...")
-                        await premium_client.start()
-                        premium_started = True
-                        config.premium_client = premium_client
-                        p_me = await premium_client.get_me()
+                        await p_client.start()
+                        config.premium_client = p_client
+                        config.premium_clients.append(p_client)
+                        extra_started_clients.append(p_client)
+                        p_me = await p_client.get_me()
                         logger.info(
                             "Premium uploader connected as %s (id=%s, is_premium=%s)",
                             p_me.first_name or p_me.username,
@@ -50,15 +50,47 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
                         )
                     except Exception as exc:
                         logger.warning("Failed to start PREMIUM_SESSION_STRING client: %s", exc)
-                        premium_client = None
                         config.premium_client = None
+
+            extra_bots, extra_sess = create_extra_upload_clients(config)
+            for bc in extra_bots:
+                try:
+                    await bc.start()
+                    extra_started_clients.append(bc)
+                    config.upload_clients.append(bc)
+                    b_me = await bc.get_me()
+                    logger.info("Extra upload bot connected as @%s (id=%s)", b_me.username, b_me.id)
+                except Exception as exc:
+                    logger.warning("Failed to start extra upload bot client: %s", exc)
+
+            for sc in extra_sess:
+                try:
+                    await sc.start()
+                    extra_started_clients.append(sc)
+                    config.premium_clients.append(sc)
+                    if config.premium_client is None:
+                        config.premium_client = sc
+                    s_me = await sc.get_me()
+                    logger.info("Extra user uploader connected as %s (id=%s)", s_me.first_name or s_me.username, s_me.id)
+                except Exception as exc:
+                    logger.warning("Failed to start extra session uploader: %s", exc)
 
             bot_client = create_bot_client(config)
             logger.info("Starting cbgram Telegram bot...")
             await bot_client.start()
             bot_started = True
+            config.upload_clients.insert(0, bot_client)
             me = await bot_client.get_me()
-            logger.info("Bot connected as @%s (id=%s)", me.username, me.id)
+            logger.info(
+                "Bot connected as @%s (id=%s) | Workers: process=%d dl=%d ul=%d | Upload clients: %d bot / %d premium",
+                me.username,
+                me.id,
+                config.process_workers,
+                config.download_workers,
+                config.upload_workers,
+                len(config.upload_clients),
+                len(config.premium_clients),
+            )
         else:
             logger.warning(
                 "Telegram bot credentials missing (API_ID / API_HASH / BOT_TOKEN). "
@@ -87,12 +119,11 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
                 await bot_client.stop()
             except Exception as exc:
                 logger.warning("Error stopping bot cleanly: %s", exc)
-        if premium_started and premium_client is not None:
-            logger.info("Stopping Telegram Premium uploader session...")
+        for ex_client in extra_started_clients:
             try:
-                await premium_client.stop()
+                await ex_client.stop()
             except Exception as exc:
-                logger.warning("Error stopping premium session cleanly: %s", exc)
+                logger.warning("Error stopping extra client cleanly: %s", exc)
 
 
 def main() -> None:
