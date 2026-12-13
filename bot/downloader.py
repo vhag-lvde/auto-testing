@@ -19,6 +19,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import time
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 import zipfile
 
@@ -269,11 +271,28 @@ def _try_wzml_direct(url: str) -> tuple[str | dict | list | None, str | None]:
         msg = str(exc)
         if "No Direct link function found" in msg or "Use ytdl" in msg:
             return url, None
+        if "filebee" in url.lower() or "Key not found" in msg:
+            logger.debug("Skipping dead share hoster %s: %s", url, msg)
+            return None, None
         logger.warning("WZML direct_link_generator failed for %s: %s", url, msg)
         return None, None
     except Exception as exc:
         logger.warning("WZML direct_link_generator unexpected error for %s: %s", url, exc)
         return None, None
+
+
+def _unwrap_dl_url(url: str) -> str:
+    if not url:
+        return url
+    val = url.strip()
+    if "dl.php" in val and "link=" in val:
+        inner = parse_qs(urlparse(val).query).get("link", [None])[0]
+        if inner and inner.startswith("http"):
+            return inner
+        cleaned = re.sub(r"^https?://[^/]+/dl\.php\?link=", "", val)
+        if cleaned.startswith("http"):
+            return cleaned
+    return val
 
 
 def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, str | None]]:
@@ -291,7 +310,20 @@ def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, st
         if os.getenv("REAL_DEBRID_API"):
             resolved, hdr = _try_wzml_direct(target)
             if isinstance(resolved, str) and resolved.startswith("http"):
-                return [(resolved, hdr), (target, None)]
+                return [(_unwrap_dl_url(resolved), hdr), (target, None)]
+            if isinstance(resolved, dict) and resolved.get("contents"):
+                items = sorted(
+                    resolved["contents"],
+                    key=lambda x: (
+                        Path(str(x.get("filename") or "")).suffix.lower() in VIDEO_EXTENSIONS,
+                        int(x.get("bytes") or 0),
+                    ),
+                    reverse=True,
+                )
+                rd_pairs = [(_unwrap_dl_url(it["url"]), hdr) for it in items if it.get("url")]
+                if rd_pairs:
+                    rd_pairs.append((target, None))
+                    return rd_pairs
         return [(target, None)]
 
     candidates: list[tuple[str, str | None]] = []
@@ -356,22 +388,24 @@ def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, st
         bypass_res = bypass_hdhub4u_url(target)
         raw_urls = extract_hdhub4u_candidate_urls(bypass_res)
         for raw_u in raw_urls:
-            resolved, hdr = _try_wzml_direct(raw_u)
+            clean_raw = _unwrap_dl_url(raw_u)
+            resolved, hdr = _try_wzml_direct(clean_raw)
             if resolved:
                 _push(resolved, hdr)
-            else:
-                _push(raw_u, None)
+            elif "filebee" not in clean_raw.lower():
+                _push(clean_raw, None)
         return candidates
 
     if any(dom in low for dom in _NEXDRIVE_DOMAINS):
         bypass_res = bypass_nexdrive_url(target)
         raw_urls = extract_candidate_download_urls(bypass_res)
         for raw_u in raw_urls:
-            resolved, hdr = _try_wzml_direct(raw_u)
+            clean_raw = _unwrap_dl_url(raw_u)
+            resolved, hdr = _try_wzml_direct(clean_raw)
             if resolved:
                 _push(resolved, hdr)
-            else:
-                _push(raw_u, None)
+            elif "filebee" not in clean_raw.lower():
+                _push(clean_raw, None)
         return candidates
 
     resolved, hdr = _try_wzml_direct(target)
@@ -382,24 +416,137 @@ def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, st
     return candidates
 
 
-async def _run_subprocess(cmd_args: list[str], timeout: int = 3600) -> tuple[int, str, str]:
+def _parse_size_token_bytes(token: str) -> int:
+    m = re.match(r"(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB|KiB|KB|B)", (token or "").strip(), re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit.startswith("g"):
+        return int(val * 1024 * 1024 * 1024)
+    if unit.startswith("m"):
+        return int(val * 1024 * 1024)
+    if unit.startswith("k"):
+        return int(val * 1024)
+    return int(val)
+
+
+async def _emit_progress_async(progress_cb: Callable[[dict], Any] | None, payload: dict) -> None:
+    if not progress_cb:
+        return
+    try:
+        res = progress_cb(payload)
+        if asyncio.iscoroutine(res):
+            await res
+    except Exception:
+        pass
+
+
+def _emit_progress_threadsafe(
+    progress_cb: Callable[[dict], Any] | None,
+    loop: asyncio.AbstractEventLoop | None,
+    payload: dict,
+) -> None:
+    if not progress_cb:
+        return
+    try:
+        if loop and loop.is_running():
+            if asyncio.iscoroutinefunction(progress_cb):
+                asyncio.run_coroutine_threadsafe(progress_cb(payload), loop)
+            else:
+                def _call():
+                    r = progress_cb(payload)
+                    if asyncio.iscoroutine(r):
+                        asyncio.create_task(r)
+                loop.call_soon_threadsafe(_call)
+        else:
+            res = progress_cb(payload)
+            if asyncio.iscoroutine(res):
+                res.close()
+    except Exception:
+        pass
+
+
+async def _run_subprocess(
+    cmd_args: list[str],
+    timeout: int = 3600,
+    progress_cb: Callable[[dict], Any] | None = None,
+) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd_args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    if not progress_cb or not proc.stdout:
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return -1, "", "Download timed out."
+
+        return (
+            proc.returncode or 0,
+            stdout.decode("utf-8", errors="replace"),
+            stderr.decode("utf-8", errors="replace"),
+        )
+
+    out_lines: list[str] = []
+    start_ts = time.monotonic()
+
+    async def _read_stdout():
+        assert proc.stdout is not None
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            out_lines.append(line)
+            if len(out_lines) > 60:
+                out_lines.pop(0)
+            m_prog = re.search(
+                r"(\d+(?:\.\d+)?(?:GiB|MiB|KiB|GB|MB|KB|B))/(\d+(?:\.\d+)?(?:GiB|MiB|KiB|GB|MB|KB|B))\((\d+)%\).*?DL:([^\s\]]+)(?:.*?ETA:([^\s\]]+))?",
+                line,
+                re.IGNORECASE,
+            )
+            if m_prog:
+                cur_b = _parse_size_token_bytes(m_prog.group(1))
+                tot_b = _parse_size_token_bytes(m_prog.group(2))
+                pct = float(m_prog.group(3))
+                speed_b = _parse_size_token_bytes(m_prog.group(4))
+                eta = m_prog.group(5) or ""
+                await _emit_progress_async(
+                    progress_cb,
+                    {
+                        "stage": "downloading",
+                        "backend": "aria2c",
+                        "current": cur_b,
+                        "total": tot_b,
+                        "percent": pct,
+                        "speed_bps": float(speed_b) if speed_b else None,
+                        "eta": eta,
+                    },
+                )
+
+    async def _read_stderr():
+        assert proc.stderr is not None
+        data = await proc.stderr.read()
+        return data.decode("utf-8", errors="replace")
+
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        _, stderr_text = await asyncio.wait_for(
+            asyncio.gather(_read_stdout(), _read_stderr()),
+            timeout=timeout,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=max(5.0, timeout - (time.monotonic() - start_ts)))
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        return -1, "", "Download timed out."
+        return -1, "\n".join(out_lines), "Download timed out."
 
-    return (
-        proc.returncode or 0,
-        stdout.decode("utf-8", errors="replace"),
-        stderr.decode("utf-8", errors="replace"),
-    )
+    return proc.returncode or 0, "\n".join(out_lines), stderr_text
 
 
 async def _download_with_aria2_rpc(uri: str, output_dir: Path, header: str | None = None, timeout: int = 3600) -> list[Path] | None:
@@ -479,6 +626,7 @@ async def _download_with_aria2_cli(
     header: str | None = None,
     max_file_mb: int = 2000,
     timeout: int = 3600,
+    progress_cb: Callable[[dict], Any] | None = None,
 ) -> DownloadResult:
     aria2_bin = shutil.which("aria2c")
     if not aria2_bin:
@@ -494,7 +642,7 @@ async def _download_with_aria2_cli(
         "--min-split-size=10M",
         "--check-certificate=false",
         "--content-disposition-default-utf8=true",
-        "--summary-interval=0",
+        f"--summary-interval={3 if progress_cb else 0}",
         "--dir",
         str(output_dir),
     ]
@@ -520,7 +668,7 @@ async def _download_with_aria2_cli(
                 cmd_args.extend(["--header", h_line.strip()])
 
     cmd_args.append(uri)
-    code, stdout, stderr = await _run_subprocess(cmd_args, timeout=timeout)
+    code, stdout, stderr = await _run_subprocess(cmd_args, timeout=timeout, progress_cb=progress_cb)
     files = collect_downloaded_files(output_dir, max_file_mb=max_file_mb)
     if code == 0 and files:
         return DownloadResult(success=True, files=files, backend="aria2c", resolved_url=uri)
@@ -544,7 +692,14 @@ def _infer_filename_from_response(url: str, headers) -> str:
     return "downloaded_movie.mp4"
 
 
-def _http_stream_download_sync(url: str, output_dir: Path, header: str | None = None, max_file_mb: int = 2000) -> DownloadResult:
+def _http_stream_download_sync(
+    url: str,
+    output_dir: Path,
+    header: str | None = None,
+    max_file_mb: int = 2000,
+    progress_cb: Callable[[dict], Any] | None = None,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> DownloadResult:
     output_dir.mkdir(parents=True, exist_ok=True)
     req_headers = {
         "User-Agent": (
@@ -569,17 +724,20 @@ def _http_stream_download_sync(url: str, output_dir: Path, header: str | None = 
                     return DownloadResult(success=False, backend="http_stream", resolved_url=url, error="URL returned HTML instead of media file.")
 
                 clen = resp.headers.get("Content-Length")
-                if max_bytes and clen and clen.isdigit() and int(clen) > max_bytes:
+                total_bytes = int(clen) if (clen and str(clen).isdigit()) else 0
+                if max_bytes and total_bytes > max_bytes:
                     return DownloadResult(
                         success=False,
                         backend="http_stream_size_limit",
                         resolved_url=url,
-                        error=f"File size ({int(clen) / (1024 * 1024):.1f} MB) exceeds MAX_TELEGRAM_FILE_MB ({max_file_mb} MB)",
+                        error=f"File size ({total_bytes / (1024 * 1024):.1f} MB) exceeds MAX_TELEGRAM_FILE_MB ({max_file_mb} MB)",
                     )
 
                 filename = _infer_filename_from_response(str(resp.url), resp.headers)
                 dest = output_dir / filename
                 total = 0
+                start_ts = time.monotonic()
+                last_emit = 0.0
                 with open(dest, "wb") as f:
                     for chunk in resp.iter_content(chunk_size=1024 * 1024):
                         if not chunk:
@@ -588,6 +746,24 @@ def _http_stream_download_sync(url: str, output_dir: Path, header: str | None = 
                         if max_bytes and total > max_bytes:
                             raise ValueError(f"File exceeds MAX_TELEGRAM_FILE_MB ({max_file_mb} MB)")
                         f.write(chunk)
+                        now = time.monotonic()
+                        if progress_cb and (now - last_emit >= 2.5 or (total_bytes and total >= total_bytes)):
+                            last_emit = now
+                            elapsed = max(0.01, now - start_ts)
+                            speed = total / elapsed
+                            pct = (total * 100.0 / total_bytes) if total_bytes else 0.0
+                            _emit_progress_threadsafe(
+                                progress_cb,
+                                loop,
+                                {
+                                    "stage": "downloading",
+                                    "backend": "http_stream",
+                                    "current": total,
+                                    "total": total_bytes,
+                                    "percent": pct,
+                                    "speed_bps": speed,
+                                },
+                            )
                 if dest.exists() and dest.stat().st_size > 0:
                     return DownloadResult(success=True, files=[dest], backend="http_stream", resolved_url=url)
                 return DownloadResult(success=False, backend="http_stream", resolved_url=url, error="Empty file downloaded.")
@@ -608,11 +784,47 @@ def _http_stream_download_sync(url: str, output_dir: Path, header: str | None = 
     return DownloadResult(success=False, backend="http_stream", resolved_url=url, error=last_err)
 
 
-def _ytdlp_download_sync(url: str, output_dir: Path, max_file_mb: int = 2000) -> DownloadResult:
+def _ytdlp_download_sync(
+    url: str,
+    output_dir: Path,
+    max_file_mb: int = 2000,
+    progress_cb: Callable[[dict], Any] | None = None,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> DownloadResult:
     if YoutubeDL is None:
         return DownloadResult(success=False, backend="yt-dlp", error="yt-dlp not installed.")
 
+    clean_url = _unwrap_dl_url(url)
+    if "dl.php" in clean_url.lower() and "link=" in clean_url.lower():
+        return DownloadResult(success=False, backend="yt-dlp", resolved_url=clean_url, error="Skipped unresolved dl.php redirect wrapper.")
+
     output_dir.mkdir(parents=True, exist_ok=True)
+    last_emit = [0.0]
+
+    def _hook(d: dict):
+        if not progress_cb or d.get("status") != "downloading":
+            return
+        now = time.monotonic()
+        if now - last_emit[0] < 2.5:
+            return
+        last_emit[0] = now
+        cur = int(d.get("downloaded_bytes") or 0)
+        tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+        pct = (cur * 100.0 / tot) if tot else 0.0
+        _emit_progress_threadsafe(
+            progress_cb,
+            loop,
+            {
+                "stage": "downloading",
+                "backend": "yt-dlp",
+                "current": cur,
+                "total": tot,
+                "percent": pct,
+                "speed_bps": d.get("speed"),
+                "eta": d.get("eta"),
+            },
+        )
+
     opts = {
         "outtmpl": str(output_dir / "%(title).120s [%(id)s].%(ext)s"),
         "format": "bestvideo+bestaudio/best",
@@ -621,18 +833,19 @@ def _ytdlp_download_sync(url: str, output_dir: Path, max_file_mb: int = 2000) ->
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
+        "progress_hooks": [_hook] if progress_cb else [],
     }
     if max_file_mb > 0:
         opts["max_filesize"] = max_file_mb * 1024 * 1024
     try:
         with YoutubeDL(opts) as ydl:
-            ydl.download([url])
+            ydl.download([clean_url])
         files = collect_downloaded_files(output_dir, max_file_mb=max_file_mb)
         if files:
-            return DownloadResult(success=True, files=files, backend="yt-dlp", resolved_url=url)
-        return DownloadResult(success=False, backend="yt-dlp", resolved_url=url, error="yt-dlp produced no media file.")
+            return DownloadResult(success=True, files=files, backend="yt-dlp", resolved_url=clean_url)
+        return DownloadResult(success=False, backend="yt-dlp", resolved_url=clean_url, error="yt-dlp produced no media file.")
     except Exception as exc:
-        return DownloadResult(success=False, backend="yt-dlp", resolved_url=url, error=str(exc))
+        return DownloadResult(success=False, backend="yt-dlp", resolved_url=clean_url, error=str(exc))
 
 
 async def download_from_magnet(
@@ -641,6 +854,7 @@ async def download_from_magnet(
     downloader_cmd: str | None = None,
     max_file_mb: int = 2000,
     timeout: int = 3600,
+    progress_cb: Callable[[dict], Any] | None = None,
 ) -> DownloadResult:
     """Download a magnet/.torrent URI using custom cmd, qBittorrent, aria2p RPC, or aria2c CLI."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -659,7 +873,14 @@ async def download_from_magnet(
     candidates = await asyncio.to_thread(resolve_download_candidates, magnet_uri)
     for cand_url, hdr in candidates:
         if cand_url.startswith("http"):
-            res = await download_direct_url(cand_url, output_dir, header=hdr, max_file_mb=max_file_mb, timeout=timeout)
+            res = await download_direct_url(
+                cand_url,
+                output_dir,
+                header=hdr,
+                max_file_mb=max_file_mb,
+                timeout=timeout,
+                progress_cb=progress_cb,
+            )
             if res.success:
                 return res
 
@@ -674,17 +895,24 @@ async def download_from_magnet(
         return DownloadResult(success=True, files=rpc_files, backend="aria2p_rpc", resolved_url=magnet_uri)
 
     # Try aria2c CLI (with WZML-X tracker list & flags)
-    aria_res = await _download_with_aria2_cli(magnet_uri, output_dir, max_file_mb=max_file_mb, timeout=timeout)
+    aria_res = await _download_with_aria2_cli(
+        magnet_uri,
+        output_dir,
+        max_file_mb=max_file_mb,
+        timeout=timeout,
+        progress_cb=progress_cb,
+    )
     if aria_res.success:
         return aria_res
 
     return aria_res
 
 
-def _check_remote_size_mb(url: str, header: str | None = None) -> float | None:
-    """Return remote Content-Length in MiB via a fast HEAD request, or None if unknown."""
+def _inspect_remote_url(url: str, header: str | None = None) -> tuple[str, float | None]:
+    """Resolve HTTP redirects (unwrapping dl.php?link=...) and return `(final_url, content_length_mb)`."""
     import requests as _requests
 
+    clean_url = _unwrap_dl_url(url)
     req_headers: dict[str, str] = {"User-Agent": "Mozilla/5.0"}
     if header:
         for line in header.splitlines():
@@ -693,13 +921,29 @@ def _check_remote_size_mb(url: str, header: str | None = None) -> float | None:
                 if k.strip():
                     req_headers[k.strip()] = v.strip()
     try:
-        resp = _requests.head(url, headers=req_headers, allow_redirects=True, timeout=10)
+        resp = _requests.head(clean_url, headers=req_headers, allow_redirects=True, timeout=10)
+        final_u = _unwrap_dl_url(str(resp.url or clean_url))
+        if final_u != clean_url and "dl.php" in str(resp.url or ""):
+            try:
+                resp2 = _requests.head(final_u, headers=req_headers, allow_redirects=True, timeout=10)
+                cl2 = resp2.headers.get("Content-Length") or resp2.headers.get("content-length")
+                if cl2 and str(cl2).isdigit():
+                    return _unwrap_dl_url(str(resp2.url or final_u)), int(cl2) / (1024 * 1024)
+            except Exception:
+                pass
+            return final_u, None
         cl = resp.headers.get("Content-Length") or resp.headers.get("content-length")
         if cl and str(cl).isdigit():
-            return int(cl) / (1024 * 1024)
+            return final_u, int(cl) / (1024 * 1024)
+        return final_u, None
     except Exception:
-        pass
-    return None
+        return clean_url, None
+
+
+def _check_remote_size_mb(url: str, header: str | None = None) -> float | None:
+    """Return remote Content-Length in MiB via a fast HEAD request, or None if unknown."""
+    _, size_mb = _inspect_remote_url(url, header)
+    return size_mb
 
 
 async def download_direct_url(
@@ -708,13 +952,17 @@ async def download_direct_url(
     header: str | None = None,
     max_file_mb: int = 2000,
     timeout: int = 3600,
+    progress_cb: Callable[[dict], Any] | None = None,
 ) -> DownloadResult:
     """
     Download a direct HTTP/HTTPS URL using aria2p RPC, aria2c CLI, pure Python streaming, or yt-dlp.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
 
-    remote_mb = await asyncio.to_thread(_check_remote_size_mb, url, header)
+    resolved_url, remote_mb = await asyncio.to_thread(_inspect_remote_url, url, header)
+    url = _unwrap_dl_url(resolved_url or url)
+
     if remote_mb is not None and remote_mb > max_file_mb:
         logger.info("Skipping oversized remote URL (%.1f MiB > %d MiB): %s", remote_mb, max_file_mb, url)
         return DownloadResult(
@@ -729,7 +977,14 @@ async def download_direct_url(
         return DownloadResult(success=True, files=rpc_files, backend="aria2p_rpc", resolved_url=url)
 
     if shutil.which("aria2c"):
-        aria_res = await _download_with_aria2_cli(url, output_dir, header=header, max_file_mb=max_file_mb, timeout=timeout)
+        aria_res = await _download_with_aria2_cli(
+            url,
+            output_dir,
+            header=header,
+            max_file_mb=max_file_mb,
+            timeout=timeout,
+            progress_cb=progress_cb,
+        )
         if aria_res.success:
             return aria_res
         if "size_limit" in (aria_res.backend or "") or (
@@ -749,7 +1004,15 @@ async def download_direct_url(
                     resolved_url=url,
                 )
 
-    stream_res = await asyncio.to_thread(_http_stream_download_sync, url, output_dir, header, max_file_mb)
+    stream_res = await asyncio.to_thread(
+        _http_stream_download_sync,
+        url,
+        output_dir,
+        header,
+        max_file_mb,
+        progress_cb,
+        loop,
+    )
     if stream_res.success:
         return stream_res
     if stream_res.backend == "http_stream_size_limit" or (
@@ -763,7 +1026,7 @@ async def download_direct_url(
         return stream_res
 
     if YoutubeDL is not None:
-        yt_res = await asyncio.to_thread(_ytdlp_download_sync, url, output_dir, max_file_mb)
+        yt_res = await asyncio.to_thread(_ytdlp_download_sync, url, output_dir, max_file_mb, progress_cb, loop)
         if yt_res.success:
             return yt_res
         return yt_res
@@ -778,6 +1041,7 @@ async def download_any(
     max_file_mb: int = 2000,
     timeout: int = 3600,
     extract_zips: bool = True,
+    progress_cb: Callable[[dict], Any] | None = None,
 ) -> DownloadResult:
     """
     Universal WZML-X + NexDrive entrypoint:
@@ -795,6 +1059,7 @@ async def download_any(
             downloader_cmd=downloader_cmd,
             max_file_mb=max_file_mb,
             timeout=timeout,
+            progress_cb=progress_cb,
         )
     else:
         candidates = await asyncio.to_thread(resolve_download_candidates, target)
@@ -811,6 +1076,7 @@ async def download_any(
                     downloader_cmd=downloader_cmd,
                     max_file_mb=max_file_mb,
                     timeout=timeout,
+                    progress_cb=progress_cb,
                 )
             else:
                 res = await download_direct_url(
@@ -819,6 +1085,7 @@ async def download_any(
                     header=hdr,
                     max_file_mb=max_file_mb,
                     timeout=timeout,
+                    progress_cb=progress_cb,
                 )
             if res.success and res.files:
                 break
