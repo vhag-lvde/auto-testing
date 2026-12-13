@@ -28,3 +28,21 @@ def create_bot_client(config: BotConfig) -> Client:
     app = Client(**kwargs)
     register_handlers(app, config)
     return app
+
+
+def create_premium_client(config: BotConfig) -> Client | None:
+    """
+    Create optional secondary cbgram user-session Client for 2GB+ (up to 4GB)
+    Telegram Premium uploads alongside the main bot.
+    """
+    if not (config.api_id and config.api_hash and config.premium_session_string):
+        return None
+    return Client(
+        name=f"{config.session_name}_premium",
+        api_id=config.api_id,
+        api_hash=config.api_hash,
+        session_string=config.premium_session_string,
+        workdir=str(config.workdir),
+        in_memory=True,
+        no_updates=True,
+    )
