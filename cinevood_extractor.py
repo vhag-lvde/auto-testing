@@ -28,6 +28,7 @@ except ImportError:
     _cffi_requests = None
 
 from hdhub4u_extractor import bypass_hdhub4u_url, extract_hdhub4u_candidate_urls
+from search_utils import build_fallback_queries, rank_search_results
 from nexdrive_bypasser import bypass_nexdrive_url, extract_candidate_download_urls
 
 logger = logging.getLogger("vegamovies.cinevood")
@@ -142,22 +143,7 @@ def detect_quality(text: str) -> str:
     return "Other"
 
 
-def search_cinevood(query: str, page: int = 1, base_url: str | None = None) -> dict:
-    """
-    Search CineVood (`https://cinevood.college/?s=<query>`) and return matching movie/series posts.
-    """
-    q = (query or "").strip()
-    origin = (base_url or os.getenv("CINEVOOD_BASE_URL") or DEFAULT_CINEVOOD_URL).strip().rstrip("/")
-    if not q:
-        return {"found": 0, "page": page, "base_url": origin, "results": []}
-
-    search_url = f"{origin}/page/{page}/" if page > 1 else f"{origin}/"
-    final_url, html_text = _fetch_html(search_url, params={"s": q}, referer=f"{origin}/", timeout=15)
-
-    parsed_final = urlparse(final_url)
-    if parsed_final.scheme and parsed_final.netloc:
-        origin = f"{parsed_final.scheme}://{parsed_final.netloc}"
-
+def _parse_cinevood_articles(html_text: str, origin: str) -> list[dict]:
     soup = BeautifulSoup(html_text, "html.parser")
     results = []
     seen_urls = set()
@@ -207,6 +193,45 @@ def search_cinevood(query: str, page: int = 1, base_url: str | None = None) -> d
                 "categories": categories,
             }
         )
+
+    return results
+
+
+def search_cinevood(query: str, page: int = 1, base_url: str | None = None) -> dict:
+    """
+    Search CineVood (`https://cinevood.college/?s=<query>`) with fuzzy fallback and relevance ranking.
+    """
+    q = (query or "").strip()
+    origin = (base_url or os.getenv("CINEVOOD_BASE_URL") or DEFAULT_CINEVOOD_URL).strip().rstrip("/")
+    if not q:
+        return {"found": 0, "page": page, "base_url": origin, "results": []}
+
+    search_url = f"{origin}/page/{page}/" if page > 1 else f"{origin}/"
+    final_url, html_text = _fetch_html(search_url, params={"s": q}, referer=f"{origin}/", timeout=15)
+
+    parsed_final = urlparse(final_url)
+    if parsed_final.scheme and parsed_final.netloc:
+        origin = f"{parsed_final.scheme}://{parsed_final.netloc}"
+
+    results = rank_search_results(q, _parse_cinevood_articles(html_text, origin))
+
+    if not results and page == 1:
+        for fb_q in build_fallback_queries(q):
+            try:
+                _, fb_html = _fetch_html(f"{origin}/", params={"s": fb_q}, referer=f"{origin}/", timeout=12)
+                fb_items = rank_search_results(q, _parse_cinevood_articles(fb_html, origin), min_score=30.0)
+                if fb_items:
+                    results = fb_items
+                    break
+            except Exception:
+                continue
+
+    if not results and page == 1:
+        try:
+            _, home_html = _fetch_html(f"{origin}/", referer=f"{origin}/", timeout=12)
+            results = rank_search_results(q, _parse_cinevood_articles(home_html, origin), min_score=32.0)
+        except Exception:
+            pass
 
     return {
         "found": len(results),
