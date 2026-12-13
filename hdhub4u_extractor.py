@@ -24,7 +24,7 @@ logger = logging.getLogger("vegamovies.hdhub4u")
 from bs4 import BeautifulSoup
 import requests as _stdlib_requests
 
-from search_utils import rank_search_results, score_title_match
+from search_utils import collect_multi_match_links, rank_search_results, score_title_match
 
 try:
     from curl_cffi import CurlOpt
@@ -707,6 +707,7 @@ def fetch_hdhub4u(
     url: str | None = None,
     page: int = 1,
     extract_top: bool = True,
+    max_matches: int = 1,
 ) -> dict:
     """
     Unified search + extraction helper for HDHub4u.
@@ -748,17 +749,14 @@ def fetch_hdhub4u(
     links = []
     page_title = top.get("title")
     qualities_seen = []
-    if extract_top and top.get("url"):
-        try:
-            extracted_title, links = extract_hdhub4u_links(top["url"])
-            if extracted_title:
-                page_title = extracted_title
-            for item in links:
-                q = item["quality"]
-                if q not in qualities_seen and q != "Other":
-                    qualities_seen.append(q)
-        except Exception:
-            links = []
+    if extract_top:
+        extracted_title, links = collect_multi_match_links(query or "", matches, extract_hdhub4u_links, max_matches=max_matches)
+        if extracted_title:
+            page_title = extracted_title
+        for item in links:
+            q = item["quality"]
+            if q not in qualities_seen and q != "Other":
+                qualities_seen.append(q)
 
     return {
         "found": True,
