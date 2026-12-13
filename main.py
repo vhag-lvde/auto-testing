@@ -15,7 +15,7 @@ import sys
 import uvicorn
 
 from api.index import app as fastapi_app
-from bot.client import create_bot_client
+from bot.client import create_bot_client, create_premium_client
 from bot.config import BotConfig, load_config
 
 logging.basicConfig(
@@ -28,9 +28,31 @@ logger = logging.getLogger("vegamovies.main")
 async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = True) -> None:
     bot_client = None
     bot_started = False
+    premium_client = None
+    premium_started = False
 
     if run_bot:
         if config.is_configured:
+            if config.premium_session_string:
+                premium_client = create_premium_client(config)
+                if premium_client is not None:
+                    try:
+                        logger.info("Starting Telegram Premium uploader session...")
+                        await premium_client.start()
+                        premium_started = True
+                        config.premium_client = premium_client
+                        p_me = await premium_client.get_me()
+                        logger.info(
+                            "Premium uploader connected as %s (id=%s, is_premium=%s)",
+                            p_me.first_name or p_me.username,
+                            p_me.id,
+                            getattr(p_me, "is_premium", None),
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to start PREMIUM_SESSION_STRING client: %s", exc)
+                        premium_client = None
+                        config.premium_client = None
+
             bot_client = create_bot_client(config)
             logger.info("Starting cbgram Telegram bot...")
             await bot_client.start()
@@ -65,6 +87,12 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
                 await bot_client.stop()
             except Exception as exc:
                 logger.warning("Error stopping bot cleanly: %s", exc)
+        if premium_started and premium_client is not None:
+            logger.info("Stopping Telegram Premium uploader session...")
+            try:
+                await premium_client.stop()
+            except Exception as exc:
+                logger.warning("Error stopping premium session cleanly: %s", exc)
 
 
 def main() -> None:
