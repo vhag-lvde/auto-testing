@@ -16,7 +16,7 @@ from urllib.parse import urljoin, urlparse
 import requests as _stdlib_requests
 from bs4 import BeautifulSoup
 
-from search_utils import build_fallback_queries, rank_search_results
+from search_utils import build_fallback_queries, collect_multi_match_links, rank_search_results
 
 try:
     from curl_cffi import CurlOpt
@@ -251,6 +251,7 @@ def fetch_vegamovies(
     url: str | None = None,
     page: int = 1,
     extract_top: bool = True,
+    max_matches: int = 1,
 ) -> dict:
     """
     Unified search + extraction helper for VegaMovies.
@@ -296,17 +297,14 @@ def fetch_vegamovies(
     links = []
     page_title = top.get("title")
     qualities_seen = []
-    if extract_top and top.get("url"):
-        try:
-            extracted_title, links = extract_download_links(top["url"])
-            if extracted_title:
-                page_title = extracted_title
-            for item in links:
-                q = item["quality"]
-                if q not in qualities_seen and q != "Other":
-                    qualities_seen.append(q)
-        except Exception:
-            links = []
+    if extract_top:
+        extracted_title, links = collect_multi_match_links(query or "", matches, extract_download_links, max_matches=max_matches)
+        if extracted_title:
+            page_title = extracted_title
+        for item in links:
+            q = item["quality"]
+            if q not in qualities_seen and q != "Other":
+                qualities_seen.append(q)
 
     return {
         "found": True,
