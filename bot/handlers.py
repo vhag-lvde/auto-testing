@@ -121,15 +121,141 @@ def _is_admin(message: Message, config: BotConfig) -> bool:
     return False
 
 
+def _render_progress_bar(percent: float, width: int = 12) -> str:
+    pct = max(0.0, min(100.0, percent))
+    filled = int(round((pct / 100.0) * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+class _TelegramProgressTracker:
+    """Rate-limited live progress message updater inside the destination channel."""
+
+    def __init__(self, client: Client, chat_id: int | str | None, query: str, min_interval: float = 4.5):
+        self.client = client
+        self.chat_id = chat_id
+        self.query = query
+        self.min_interval = min_interval
+        self.status_msg: Message | None = None
+        self.source_label = ""
+        self.quality_label = ""
+        self._last_edit_ts = 0.0
+        self._last_text = ""
+        self._upload_start_ts = 0.0
+        self._lock = asyncio.Lock()
+
+    def set_source(self, source_label: str, quality_label: str) -> None:
+        self.source_label = source_label
+        self.quality_label = quality_label
+
+    async def start(self, text: str) -> None:
+        if not self.chat_id:
+            return
+        async with self._lock:
+            try:
+                self.status_msg = await self.client.send_message(
+                    chat_id=self.chat_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                )
+                self._last_text = text
+                self._last_edit_ts = time.monotonic()
+            except Exception as exc:
+                logger.debug("Could not send initial progress message: %s", exc)
+
+    async def update(self, text: str, force: bool = False) -> None:
+        if not self.chat_id or not self.status_msg:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_edit_ts) < self.min_interval:
+            return
+        if text == self._last_text:
+            return
+        async with self._lock:
+            now = time.monotonic()
+            if not force and (now - self._last_edit_ts) < self.min_interval:
+                return
+            if text == self._last_text:
+                return
+            try:
+                await self.status_msg.edit_text(text=text, parse_mode=ParseMode.HTML)
+                self._last_text = text
+                self._last_edit_ts = now
+            except Exception:
+                pass
+
+    async def on_download_progress(self, payload: dict) -> None:
+        cur = int(payload.get("current") or 0)
+        tot = int(payload.get("total") or 0)
+        pct = float(payload.get("percent") or 0.0)
+        if not pct and tot > 0:
+            pct = (cur * 100.0) / tot
+        speed = payload.get("speed_bps")
+        eta = payload.get("eta")
+
+        bar = _render_progress_bar(pct)
+        src = html.escape(f"{self.source_label} · {self.quality_label}".strip(" ·"))
+        size_line = f"{_format_size(cur)} / {_format_size(tot)}" if tot else _format_size(cur)
+        speed_txt = f"{_format_size(int(speed))}/s" if speed else "..."
+        eta_txt = f" | ⏱ {html.escape(str(eta))}" if eta else ""
+        text = (
+            f"⬇️ <b>Downloading</b> ({src})\n"
+            f"🎬 <code>{html.escape(self.query)}</code>\n"
+            f"<code>[{bar}]</code> <b>{pct:.1f}%</b>\n"
+            f"📦 {size_line} | ⚡ {speed_txt}{eta_txt}"
+        )
+        await self.update(text, force=False)
+
+    def begin_upload(self, file_name: str, total_bytes: int) -> None:
+        self._upload_start_ts = time.monotonic()
+
+    async def on_upload_progress(self, file_name: str, current: int, total: int) -> None:
+        pct = (current * 100.0 / total) if total > 0 else 0.0
+        elapsed = max(0.1, time.monotonic() - (self._upload_start_ts or time.monotonic()))
+        speed = current / elapsed
+        bar = _render_progress_bar(pct)
+        text = (
+            f"⬆️ <b>Uploading to Channel</b>\n"
+            f"🎬 <code>{html.escape(file_name)}</code>\n"
+            f"<code>[{bar}]</code> <b>{pct:.1f}%</b>\n"
+            f"📦 {_format_size(current)} / {_format_size(total)} | ⚡ {_format_size(int(speed))}/s"
+        )
+        await self.update(text, force=False)
+
+    async def finish(self, delete: bool = True, final_text: str | None = None) -> None:
+        if not self.status_msg:
+            return
+        if delete:
+            try:
+                await self.status_msg.delete()
+                self.status_msg = None
+            except Exception:
+                pass
+        elif final_text:
+            await self.update(final_text, force=True)
+
+
 async def _upload_file_to_channel(
     client: Client,
     chat_id: int | str,
     file_path: Path,
     thumb_path: Path | None,
     caption: str,
+    progress_tracker: _TelegramProgressTracker | None = None,
 ) -> Message | None:
     thumb_arg = str(thumb_path) if (thumb_path and thumb_path.exists()) else None
     is_video = file_path.suffix.lower() in VIDEO_EXTENSIONS
+    total_size = file_path.stat().st_size if file_path.exists() else 0
+
+    async def _progress(current: int, total: int):
+        if progress_tracker:
+            await progress_tracker.on_upload_progress(file_path.name, current, total or total_size)
+
+    if progress_tracker:
+        progress_tracker.begin_upload(file_path.name, total_size)
+        await progress_tracker.update(
+            f"⬆️ <b>Uploading:</b> <code>{html.escape(file_path.name)}</code> ({_format_size(total_size)})...",
+            force=True,
+        )
 
     if is_video:
         return await client.send_video(
@@ -140,6 +266,7 @@ async def _upload_file_to_channel(
             thumb=thumb_arg,
             file_name=file_path.name,
             supports_streaming=True,
+            progress=_progress if progress_tracker else None,
         )
 
     return await client.send_document(
@@ -149,6 +276,7 @@ async def _upload_file_to_channel(
         parse_mode=ParseMode.HTML,
         thumb=thumb_arg,
         file_name=file_path.name,
+        progress=_progress if progress_tracker else None,
     )
 
 
@@ -173,8 +301,12 @@ async def process_no_result_request(
         _INFLIGHT_KEYS.add(dedupe_key)
 
     job_dir = config.download_dir / f"job_{int(time.time())}"
+    target_chat = config.file_channel_id or (source_message.chat.id if source_message else None)
+    tracker = _TelegramProgressTracker(client=client, chat_id=target_chat, query=req.query)
+    keep_status_on_error = False
     try:
         logger.info("Processing #NoResults request: query=%r user_id=%s name=%s", req.query, req.user_id, req.name)
+        await tracker.start(f"🔎 <b>Searching:</b> <code>{html.escape(req.query)}</code>...")
 
         # Run BMS, 1TamilMV, VegaMovies, CineVood, and HDHub4u searches concurrently
         bms_task = asyncio.to_thread(
@@ -242,85 +374,54 @@ async def process_no_result_request(
         # 1. Try 1TamilMV magnet first if available
         if chosen_tmv and chosen_tmv.get("magnet"):
             logger.info("Trying 1TamilMV magnet (%s) for %r", chosen_tmv.get("quality"), req.query)
+            tracker.set_source("1TamilMV", str(chosen_tmv.get("quality") or "Magnet"))
+            await tracker.update(
+                f"🧲 <b>Trying 1TamilMV:</b> <code>{html.escape(req.query)}</code>...",
+                force=True,
+            )
             dl_res = await download_any(
                 source_url=chosen_tmv["magnet"],
                 output_dir=job_dir,
                 downloader_cmd=config.magnet_downloader_cmd,
                 max_file_mb=config.max_telegram_file_mb,
+                progress_cb=tracker.on_download_progress,
             )
             if dl_res.success and dl_res.files:
                 used_source = "1tamilmv"
             else:
                 logger.warning("1TamilMV download failed for %r: %s", req.query, dl_res.error)
 
-        # 2. Fallback: VegaMovies -> NexDrive -> WZML direct download
-        if dl_res is None or not dl_res.success or not dl_res.files:
-            for link_item in vega_links:
+        # 2-4. Fallback HTTP pipelines: VegaMovies -> CineVood -> HDHub4u
+        fallback_sources = [
+            ("VegaMovies", "vegamovies_nexdrive", vega_links),
+            ("CineVood", "cinevood", cine_links),
+            ("HDHub4u", "hdhub4u", hdhub_links),
+        ]
+        for label, src_key, cand_links in fallback_sources:
+            if dl_res is not None and dl_res.success and dl_res.files:
+                break
+            for link_item in cand_links:
                 if not link_item.get("url"):
                     continue
-                logger.info(
-                    "Trying VegaMovies -> NexDrive pipeline (%s) for %r: %s",
-                    link_item.get("quality"),
-                    req.query,
-                    link_item["url"],
+                qual_label = str(link_item.get("quality") or "HD")
+                logger.info("Trying %s pipeline (%s) for %r: %s", label, qual_label, req.query, link_item["url"])
+                tracker.set_source(label, qual_label)
+                await tracker.update(
+                    f"⬇️ <b>Resolving {html.escape(label)} ({html.escape(qual_label)}):</b> <code>{html.escape(req.query)}</code>...",
+                    force=True,
                 )
                 dl_res = await download_any(
                     source_url=link_item["url"],
                     output_dir=job_dir,
                     downloader_cmd=config.magnet_downloader_cmd,
                     max_file_mb=config.max_telegram_file_mb,
+                    progress_cb=tracker.on_download_progress,
                 )
                 if dl_res.success and dl_res.files:
-                    used_source = "vegamovies_nexdrive"
-                    chosen_quality = {"quality": link_item.get("quality") or "HD"}
+                    used_source = src_key
+                    chosen_quality = {"quality": qual_label}
                     break
-                logger.warning("VegaMovies candidate failed (%s): %s", link_item.get("quality"), dl_res.error)
-
-        # 3. Fallback: CineVood -> MobileJSR/FastDL -> WZML direct download
-        if dl_res is None or not dl_res.success or not dl_res.files:
-            for link_item in cine_links:
-                if not link_item.get("url"):
-                    continue
-                logger.info(
-                    "Trying CineVood pipeline (%s) for %r: %s",
-                    link_item.get("quality"),
-                    req.query,
-                    link_item["url"],
-                )
-                dl_res = await download_any(
-                    source_url=link_item["url"],
-                    output_dir=job_dir,
-                    downloader_cmd=config.magnet_downloader_cmd,
-                    max_file_mb=config.max_telegram_file_mb,
-                )
-                if dl_res.success and dl_res.files:
-                    used_source = "cinevood"
-                    chosen_quality = {"quality": link_item.get("quality") or "HD"}
-                    break
-                logger.warning("CineVood candidate failed (%s): %s", link_item.get("quality"), dl_res.error)
-
-        # 4. Fallback: HDHub4u -> HubCDN/HubDrive/HubCloud/GreenMotors -> WZML direct download
-        if dl_res is None or not dl_res.success or not dl_res.files:
-            for link_item in hdhub_links:
-                if not link_item.get("url"):
-                    continue
-                logger.info(
-                    "Trying HDHub4u pipeline (%s) for %r: %s",
-                    link_item.get("quality"),
-                    req.query,
-                    link_item["url"],
-                )
-                dl_res = await download_any(
-                    source_url=link_item["url"],
-                    output_dir=job_dir,
-                    downloader_cmd=config.magnet_downloader_cmd,
-                    max_file_mb=config.max_telegram_file_mb,
-                )
-                if dl_res.success and dl_res.files:
-                    used_source = "hdhub4u"
-                    chosen_quality = {"quality": link_item.get("quality") or "HD"}
-                    break
-                logger.warning("HDHub4u candidate failed (%s): %s", link_item.get("quality"), dl_res.error)
+                logger.warning("%s candidate failed (%s): %s", label, qual_label, dl_res.error)
 
         if dl_res is None:
             logger.info("No 1TamilMV, VegaMovies, CineVood, or HDHub4u link found for %r", req.query)
@@ -345,7 +446,6 @@ async def process_no_result_request(
                 "saved_thumb": str(bms_info.get("saved_image_path")) if bms_info.get("saved_image_path") else None,
             }
 
-        target_chat = config.file_channel_id or (source_message.chat.id if source_message else None)
         if not target_chat:
             logger.error("FILE_CHANNEL_ID is not configured; cannot upload downloaded file.")
             return {"status": "missing_file_channel", "files": [str(f) for f in dl_res.files]}
@@ -382,6 +482,7 @@ async def process_no_result_request(
                     file_path=file_path,
                     thumb_path=thumb_path,
                     caption=caption,
+                    progress_tracker=tracker,
                 )
             except Exception as exc:
                 logger.exception(
@@ -390,6 +491,11 @@ async def process_no_result_request(
                     target_chat,
                     _format_size(file_size),
                     exc,
+                )
+                keep_status_on_error = True
+                await tracker.finish(
+                    delete=False,
+                    final_text=f"❌ <b>Upload failed</b> for <code>{html.escape(req.query)}</code>: {html.escape(str(exc)[:180])}",
                 )
                 raise
             if sent:
@@ -402,6 +508,7 @@ async def process_no_result_request(
                     req.query,
                 )
 
+        await tracker.finish(delete=True)
         return {
             "status": "uploaded",
             "source": used_source,
@@ -412,6 +519,8 @@ async def process_no_result_request(
             "saved_thumb": str(bms_info.get("saved_image_path")) if bms_info.get("saved_image_path") else None,
         }
     finally:
+        if not keep_status_on_error:
+            await tracker.finish(delete=True)
         async with _INFLIGHT_LOCK:
             _INFLIGHT_KEYS.discard(dedupe_key)
         if config.delete_after_upload and job_dir.exists():
