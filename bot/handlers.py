@@ -7,6 +7,7 @@ cbgram (Pyrogram-compatible) message handlers for:
 import asyncio
 import html
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -28,7 +29,15 @@ from bot.media import fetch_bms_and_save_thumbnail
 from bot.parser import NoResultRequest, is_no_result_message, parse_no_result_message
 from cinevood_extractor import fetch_cinevood, search_cinevood
 from hdhub4u_extractor import fetch_hdhub4u, search_hdhub4u
-from search_utils import extract_query_languages, score_title_match
+from search_utils import (
+    build_release_queue,
+    detect_resolution_info,
+    detect_source_quality,
+    extract_languages_from_text,
+    extract_query_languages,
+    format_af_release_name,
+    score_title_match,
+)
 from tamilmv_extractor import fetch_1tamilmv
 from vegamovie import fetch_vegamovies, search_vegamovies
 
@@ -55,37 +64,57 @@ def _build_upload_caption(
     file_path: Path | None = None,
 ) -> str:
     bms_data = (bms_info.get("bms") or {}).get("data") or {}
-    title = bms_data.get("title") or tmv_data.get("title") or req.query
-    lines = [f"<b>🎬 {html.escape(str(title))}</b>"]
+    raw_name = (
+        file_path.name
+        if file_path
+        else (chosen_quality or {}).get("heading")
+        or tmv_data.get("title")
+        or bms_data.get("title")
+        or req.query
+    )
+    af_title = format_af_release_name(str(raw_name))
 
-    meta_parts = []
-    if bms_data.get("rating"):
-        meta_parts.append(f"⭐ {html.escape(str(bms_data['rating']))}")
-    if bms_data.get("duration"):
-        meta_parts.append(f"⏱ {html.escape(str(bms_data['duration']))}")
-    if bms_data.get("certificate"):
-        meta_parts.append(f"🔞 {html.escape(str(bms_data['certificate']))}")
-    if meta_parts:
-        lines.append(" | ".join(meta_parts))
+    meta_blob = " ".join(
+        str(x)
+        for x in (
+            file_path.name if file_path else "",
+            (chosen_quality or {}).get("quality") or "",
+            (chosen_quality or {}).get("heading") or "",
+            (chosen_quality or {}).get("post_title") or "",
+            tmv_data.get("title") or "",
+        )
+        if x
+    )
 
-    if bms_data.get("languages"):
-        lines.append(f"<b>Audio/Lang:</b> {html.escape(', '.join(bms_data['languages']))}")
-    if bms_data.get("genres"):
-        lines.append(f"<b>Genres:</b> {html.escape(', '.join(bms_data['genres']))}")
-    if bms_data.get("release_date"):
-        lines.append(f"<b>Release:</b> {html.escape(str(bms_data['release_date']))}")
+    _, res_label = detect_resolution_info(meta_blob)
+    if chosen_quality and chosen_quality.get("quality") in {"360p", "480p", "720p", "1080p", "2K", "4K"}:
+        res_label = str(chosen_quality["quality"])
+    _, src_label = detect_source_quality(meta_blob)
+    if not src_label and chosen_quality and chosen_quality.get("source_label"):
+        src_label = str(chosen_quality["source_label"])
+    quality_line = f"{res_label} · {src_label}" if src_label else res_label
 
-    if chosen_quality and chosen_quality.get("quality"):
-        lines.append(f"<b>Quality:</b> <code>{html.escape(str(chosen_quality['quality']))}</code>")
+    langs = extract_languages_from_text(
+        f"{file_path.name if file_path else ''} {(chosen_quality or {}).get('heading') or ''} {(chosen_quality or {}).get('post_title') or ''}"
+    )
+    if not langs and chosen_quality and chosen_quality.get("lang_bucket") and chosen_quality.get("lang_bucket") != "Default":
+        lang_line = str(chosen_quality["lang_bucket"])
+    elif langs:
+        lang_line = " + ".join(langs)
+    elif bms_data.get("languages"):
+        lang_line = ", ".join(str(x) for x in bms_data["languages"])
+    else:
+        lang_line = "Multi / Original"
 
-    if file_path and file_path.exists():
-        lines.append(f"<b>File:</b> <code>{html.escape(file_path.name)}</code> ({_format_size(file_path.stat().st_size)})")
+    size_line = _format_size(file_path.stat().st_size) if (file_path and file_path.exists()) else "N/A"
 
-    if req.name or req.user_id:
-        requester = html.escape(req.name or "User")
-        uid = f" (<code>{html.escape(req.user_id)}</code>)" if req.user_id else ""
-        lines.append(f"<b>Requested By:</b> {requester}{uid}")
-
+    lines = [
+        f"<b>🎬 {html.escape(af_title)}</b>",
+        "",
+        f"<blockquote><b>⚙️ Quality :</b> <code>{html.escape(quality_line)}</code>",
+        f"<b>🔊 Lang    :</b> <code>{html.escape(lang_line)}</code>",
+        f"<b>📦 Size    :</b> <code>{html.escape(size_line)}</code></blockquote>",
+    ]
     return "\n".join(lines)[:1024]
 
 
@@ -316,10 +345,10 @@ async def process_no_result_request(
             config.thumb_dir,
             config.default_city,
         )
-        tmv_task = asyncio.to_thread(fetch_1tamilmv, req.query)
-        vega_task = asyncio.to_thread(fetch_vegamovies, req.query, None, 1, True)
-        cine_task = asyncio.to_thread(fetch_cinevood, req.query, None, 1, True)
-        hdhub_task = asyncio.to_thread(fetch_hdhub4u, req.query, None, 1, True)
+        tmv_task = asyncio.to_thread(fetch_1tamilmv, req.query, None, 4)
+        vega_task = asyncio.to_thread(fetch_vegamovies, req.query, None, 1, True, 4)
+        cine_task = asyncio.to_thread(fetch_cinevood, req.query, None, 1, True, 4)
+        hdhub_task = asyncio.to_thread(fetch_hdhub4u, req.query, None, 1, True, 4)
 
         bms_info, tmv_res, vega_res, cine_res, hdhub_res = await asyncio.gather(
             bms_task,
@@ -346,128 +375,37 @@ async def process_no_result_request(
             logger.warning("HDHub4u search error for %r: %s", req.query, hdhub_res)
             hdhub_res = {"found": False, "links": [], "matches": []}
 
-        chosen_tmv = pick_best_magnet(
-            tmv_res.get("qualities") or [],
-            config.preferred_qualities,
-            max_file_mb=config.max_telegram_file_mb,
-        )
-        vega_links = pick_ordered_vegamovies_links(
-            vega_res.get("links") or [],
-            config.preferred_qualities,
-            max_file_mb=config.max_telegram_file_mb,
-        )
-        cine_links = pick_ordered_vegamovies_links(
-            cine_res.get("links") or [],
-            config.preferred_qualities,
-            max_file_mb=config.max_telegram_file_mb,
-        )
-        hdhub_links = pick_ordered_vegamovies_links(
-            hdhub_res.get("links") or [],
-            config.preferred_qualities,
-            max_file_mb=config.max_telegram_file_mb,
-        )
         thumb_path: Path | None = bms_info.get("telegram_thumb_path") or bms_info.get("saved_image_path")
+        effective_max_mb = config.effective_max_file_mb
 
-        dl_res = None
-        chosen_quality = chosen_tmv
-        used_source = None
-
-        req_langs = extract_query_languages(req.query)
-
-        tmv_title = (tmv_res.get("title") or ((tmv_res.get("top_match") or {}).get("title")) or "")
-        tmv_score = score_title_match(req.query, tmv_title) if chosen_tmv else 0.0
-        tmv_has_req_lang = (
-            not req_langs
-            or any(lang in f"{tmv_title} {chosen_tmv.get('quality') or ''}".lower() for lang in req_langs)
-        ) if chosen_tmv else False
-
-        http_sources = [
-            ("VegaMovies", "vegamovies_nexdrive", vega_res, vega_links, 3),
-            ("CineVood", "cinevood", cine_res, cine_links, 2),
-            ("HDHub4u", "hdhub4u", hdhub_res, hdhub_links, 1),
+        tmv_items = [
+            q_item for q_item in (tmv_res.get("qualities") or [])
+            if score_title_match(req.query, str(q_item.get("post_title") or tmv_res.get("title") or "")) >= 25.0
         ]
-        scored_http_sources = []
-        for label, src_key, res_obj, cand_links, tie_bias in http_sources:
-            if not cand_links:
-                continue
-            src_title = res_obj.get("title") or ((res_obj.get("top_match") or {}).get("title")) or ""
-            sc = score_title_match(req.query, src_title)
-            if sc < 25.0:
-                logger.info("Skipping %s for %r due to low title match score (%.1f): %r", label, req.query, sc, src_title[:70])
-                continue
-            has_lang = not req_langs or any(lang in src_title.lower() for lang in req_langs)
-            scored_http_sources.append((has_lang, sc, tie_bias, label, src_key, cand_links))
+        http_site_sources: list[tuple[str, str, list[dict]]] = []
+        for label, src_key, res_obj in (
+            ("VegaMovies", "vegamovies_nexdrive", vega_res),
+            ("CineVood", "cinevood", cine_res),
+            ("HDHub4u", "hdhub4u", hdhub_res),
+        ):
+            valid_links = [
+                lk for lk in (res_obj.get("links") or [])
+                if score_title_match(req.query, str(lk.get("post_title") or res_obj.get("title") or "")) >= 25.0
+            ]
+            if valid_links:
+                http_site_sources.append((label, src_key, valid_links))
 
-        scored_http_sources.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        release_slots = build_release_queue(
+            query=req.query,
+            tmv_topics=tmv_items,
+            site_sources=http_site_sources,
+            max_file_mb=effective_max_mb,
+            max_quality=config.max_quality,
+            real_debrid_enabled=bool(os.getenv("REAL_DEBRID_API")),
+        )
 
-        async def _try_1tamilmv():
-            nonlocal dl_res, used_source, chosen_quality
-            if not (chosen_tmv and chosen_tmv.get("magnet")) or tmv_score < 25.0:
-                if chosen_tmv and tmv_score < 25.0:
-                    logger.info("Skipping 1TamilMV for %r due to low match score (%.1f): %r", req.query, tmv_score, tmv_title[:70])
-                return
-            logger.info("Trying 1TamilMV magnet (%s) for %r", chosen_tmv.get("quality"), req.query)
-            tracker.set_source("1TamilMV", str(chosen_tmv.get("quality") or "Magnet"))
-            await tracker.update(
-                f"🧲 <b>Trying 1TamilMV:</b> <code>{html.escape(req.query)}</code>...",
-                force=True,
-            )
-            res = await download_any(
-                source_url=chosen_tmv["magnet"],
-                output_dir=job_dir,
-                downloader_cmd=config.magnet_downloader_cmd,
-                max_file_mb=config.max_telegram_file_mb,
-                progress_cb=tracker.on_download_progress,
-            )
-            dl_res = res
-            if res.success and res.files:
-                used_source = "1tamilmv"
-                chosen_quality = chosen_tmv
-            else:
-                logger.warning("1TamilMV download failed for %r: %s", req.query, res.error)
-
-        async def _try_http_sources():
-            nonlocal dl_res, used_source, chosen_quality
-            for _, _, _, label, src_key, cand_links in scored_http_sources:
-                if dl_res is not None and dl_res.success and dl_res.files:
-                    break
-                for link_item in cand_links:
-                    if not link_item.get("url"):
-                        continue
-                    qual_label = str(link_item.get("quality") or "HD")
-                    logger.info("Trying %s pipeline (%s) for %r: %s", label, qual_label, req.query, link_item["url"])
-                    tracker.set_source(label, qual_label)
-                    await tracker.update(
-                        f"⬇️ <b>Resolving {html.escape(label)} ({html.escape(qual_label)}):</b> <code>{html.escape(req.query)}</code>...",
-                        force=True,
-                    )
-                    res = await download_any(
-                        source_url=link_item["url"],
-                        output_dir=job_dir,
-                        downloader_cmd=config.magnet_downloader_cmd,
-                        max_file_mb=config.max_telegram_file_mb,
-                        progress_cb=tracker.on_download_progress,
-                    )
-                    dl_res = res
-                    if res.success and res.files:
-                        used_source = src_key
-                        chosen_quality = {"quality": qual_label}
-                        return
-                    logger.warning("%s candidate failed (%s): %s", label, qual_label, res.error)
-
-        # Prefer matching-language HTTP source ahead of wrong-language 1TamilMV when query requests a language
-        best_http_has_lang = bool(scored_http_sources and scored_http_sources[0][0])
-        if req_langs and not tmv_has_req_lang and best_http_has_lang:
-            await _try_http_sources()
-            if dl_res is None or not dl_res.success or not dl_res.files:
-                await _try_1tamilmv()
-        else:
-            await _try_1tamilmv()
-            if dl_res is None or not dl_res.success or not dl_res.files:
-                await _try_http_sources()
-
-        if dl_res is None:
-            logger.info("No 1TamilMV, VegaMovies, CineVood, or HDHub4u link found for %r", req.query)
+        if not release_slots:
+            logger.info("No eligible release slots found within max_quality=%s and max_mb=%d for %r", config.max_quality, effective_max_mb, req.query)
             return {
                 "status": "not_found",
                 "query": req.query,
@@ -475,90 +413,160 @@ async def process_no_result_request(
                 "saved_thumb": str(bms_info.get("saved_image_path")) if bms_info.get("saved_image_path") else None,
             }
 
-        if not dl_res.success or not dl_res.files:
+        if not target_chat:
+            logger.error("FILE_CHANNEL_ID is not configured; cannot upload downloaded files.")
+            return {"status": "missing_file_channel", "slots": len(release_slots)}
+
+        meta_map = {
+            "1tamilmv": tmv_res,
+            "cinevood": cine_res,
+            "hdhub4u": hdhub_res,
+            "vegamovies_nexdrive": vega_res,
+        }
+
+        uploaded_ids: list[int] = []
+        uploaded_qualities: list[str] = []
+        used_sources: list[str] = []
+        last_dl_res = None
+
+        for slot_idx, slot in enumerate(release_slots, start=1):
+            slot_dir = job_dir / f"slot_{slot_idx}"
+            slot_lang = slot["lang_bucket"]
+            slot_res = slot["resolution"]
+            slot_uploaded = False
+
+            try:
+                for cand in slot["candidates"]:
+                    cand_label = f"{cand['label']} ({slot_lang} · {slot_res})"
+                    logger.info(
+                        "Slot %d/%d [%s | %s | tier=%d] trying %s: %s",
+                        slot_idx,
+                        len(release_slots),
+                        slot_lang,
+                        slot_res,
+                        cand["source_tier"],
+                        cand["label"],
+                        cand["url"][:90],
+                    )
+                    tracker.set_source(cand["label"], f"{slot_lang} · {slot_res}")
+                    await tracker.update(
+                        f"⬇️ <b>[{slot_idx}/{len(release_slots)}] Resolving {html.escape(cand_label)}:</b> <code>{html.escape(req.query)}</code>...",
+                        force=True,
+                    )
+                    dl_res = await download_any(
+                        source_url=cand["url"],
+                        output_dir=slot_dir,
+                        downloader_cmd=config.magnet_downloader_cmd,
+                        max_file_mb=effective_max_mb,
+                        progress_cb=tracker.on_download_progress,
+                    )
+                    last_dl_res = dl_res
+                    if not dl_res.success or not dl_res.files:
+                        logger.warning("%s candidate failed (%s): %s", cand["label"], slot_res, dl_res.error)
+                        continue
+
+                    meta_title = meta_map.get(cand["source_key"], vega_res)
+                    chosen_info = {
+                        "quality": slot_res,
+                        "source_label": cand["source_label"],
+                        "lang_bucket": slot_lang,
+                        "heading": cand["heading"],
+                        "post_title": cand["post_title"],
+                    }
+
+                    for file_path in dl_res.files:
+                        file_size = file_path.stat().st_size if file_path.exists() else 0
+                        needs_premium = file_size > 2000 * 1024 * 1024
+                        if needs_premium:
+                            if not config.allow_2gb_plus_upload or not config.has_premium_uploader:
+                                logger.warning(
+                                    "Skipping %s (%s): >2000 MiB and 2GB+ Premium upload is disabled/unconfigured.",
+                                    file_path.name,
+                                    _format_size(file_size),
+                                )
+                                continue
+                            upload_client = config.premium_client or client
+                        else:
+                            upload_client = client
+
+                        caption = _build_upload_caption(
+                            req=req,
+                            bms_info=bms_info,
+                            tmv_data=meta_title,
+                            chosen_quality=chosen_info,
+                            file_path=file_path,
+                        )
+                        logger.info(
+                            "Uploading %s (%s, premium=%s) to chat_id=%s for %r",
+                            file_path.name,
+                            _format_size(file_size),
+                            needs_premium,
+                            target_chat,
+                            req.query,
+                        )
+                        try:
+                            sent = await _upload_file_to_channel(
+                                client=upload_client,
+                                chat_id=target_chat,
+                                file_path=file_path,
+                                thumb_path=thumb_path,
+                                caption=caption,
+                                progress_tracker=tracker,
+                            )
+                        except Exception as exc:
+                            logger.exception(
+                                "Telegram upload failed for %s (chat_id=%s, size=%s): %s",
+                                file_path.name,
+                                target_chat,
+                                _format_size(file_size),
+                                exc,
+                            )
+                            keep_status_on_error = True
+                            await tracker.finish(
+                                delete=False,
+                                final_text=f"❌ <b>Upload failed</b> for <code>{html.escape(req.query)}</code>: {html.escape(str(exc)[:180])}",
+                            )
+                            raise
+                        if sent:
+                            uploaded_ids.append(sent.id)
+                            uploaded_qualities.append(f"{slot_lang}:{slot_res}")
+                            if cand["source_key"] not in used_sources:
+                                used_sources.append(cand["source_key"])
+                            slot_uploaded = True
+                            logger.info(
+                                "Uploaded %s to chat_id=%s (msg_id=%s) for %r",
+                                file_path.name,
+                                target_chat,
+                                sent.id,
+                                req.query,
+                            )
+
+                    if slot_uploaded:
+                        break
+            finally:
+                if config.delete_after_upload and slot_dir.exists():
+                    shutil.rmtree(slot_dir, ignore_errors=True)
+
+        if not uploaded_ids:
             logger.warning(
-                "All download attempts failed (%s) for %r: %s",
-                dl_res.backend,
+                "All release slots failed for %r (last_error=%s)",
                 req.query,
-                dl_res.error,
+                last_dl_res.error if last_dl_res else "none",
             )
             return {
                 "status": "download_failed",
-                "backend": dl_res.backend,
-                "error": dl_res.error,
+                "backend": last_dl_res.backend if last_dl_res else "none",
+                "error": last_dl_res.error if last_dl_res else "All release candidates failed.",
                 "saved_thumb": str(bms_info.get("saved_image_path")) if bms_info.get("saved_image_path") else None,
             }
-
-        if not target_chat:
-            logger.error("FILE_CHANNEL_ID is not configured; cannot upload downloaded file.")
-            return {"status": "missing_file_channel", "files": [str(f) for f in dl_res.files]}
-
-        if used_source == "1tamilmv":
-            meta_title = tmv_res
-        elif used_source == "cinevood":
-            meta_title = cine_res
-        elif used_source == "hdhub4u":
-            meta_title = hdhub_res
-        else:
-            meta_title = vega_res
-        uploaded_ids = []
-        for file_path in dl_res.files:
-            file_size = file_path.stat().st_size if file_path.exists() else 0
-            caption = _build_upload_caption(
-                req=req,
-                bms_info=bms_info,
-                tmv_data=meta_title,
-                chosen_quality=chosen_quality,
-                file_path=file_path,
-            )
-            logger.info(
-                "Uploading %s (%s) to chat_id=%s for %r",
-                file_path.name,
-                _format_size(file_size),
-                target_chat,
-                req.query,
-            )
-            try:
-                sent = await _upload_file_to_channel(
-                    client=client,
-                    chat_id=target_chat,
-                    file_path=file_path,
-                    thumb_path=thumb_path,
-                    caption=caption,
-                    progress_tracker=tracker,
-                )
-            except Exception as exc:
-                logger.exception(
-                    "Telegram upload failed for %s (chat_id=%s, size=%s): %s",
-                    file_path.name,
-                    target_chat,
-                    _format_size(file_size),
-                    exc,
-                )
-                keep_status_on_error = True
-                await tracker.finish(
-                    delete=False,
-                    final_text=f"❌ <b>Upload failed</b> for <code>{html.escape(req.query)}</code>: {html.escape(str(exc)[:180])}",
-                )
-                raise
-            if sent:
-                uploaded_ids.append(sent.id)
-                logger.info(
-                    "Uploaded %s to chat_id=%s (msg_id=%s) for %r",
-                    file_path.name,
-                    target_chat,
-                    sent.id,
-                    req.query,
-                )
 
         await tracker.finish(delete=True)
         return {
             "status": "uploaded",
-            "source": used_source,
-            "backend": dl_res.backend,
+            "sources": used_sources,
             "uploaded_message_ids": uploaded_ids,
+            "uploaded_qualities": uploaded_qualities,
             "file_channel": target_chat,
-            "quality": chosen_quality.get("quality") if chosen_quality else None,
             "saved_thumb": str(bms_info.get("saved_image_path")) if bms_info.get("saved_image_path") else None,
         }
     finally:
@@ -586,10 +594,43 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             "• /vega <code>movie name</code> — Search VegaMovies posts\n"
             "• /cinevood <code>movie name</code> — Search CineVood posts\n"
             "• /hdhub <code>movie name</code> — Search HDHub4u posts\n"
+            "• /2gb <code>on|off</code> — Toggle 2GB+ Premium upload limit\n"
             "• /dl <code>url or magnet</code> — Download & upload any link to File Channel\n\n"
             f"<b>Downloader Backend:</b> <code>{backend}</code>"
         )
         await message.reply_text(text, parse_mode=ParseMode.HTML)
+
+    @app.on_message(filters.command(["2gb", "bigfile"]))
+    async def cmd_2gb(client: Client, message: Message):
+        if not _is_admin(message, config):
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) >= 2 and parts[1].strip():
+            arg = parts[1].strip().lower()
+            if arg in {"on", "true", "1", "yes", "enable"}:
+                if not config.has_premium_uploader:
+                    await message.reply_text(
+                        "⚠️ <b>2GB+ Upload ON karne ke liye Telegram Premium session zaroori hai!</b>\n"
+                        "Koyeb env me <code>PREMIUM_SESSION_STRING</code> (ya <code>SESSION_STRING</code>) add karo, kyunki normal bot token sirf 2000 MB tak hi upload kar sakta hai.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return
+                config.allow_2gb_plus_upload = True
+            elif arg in {"off", "false", "0", "no", "disable"}:
+                config.allow_2gb_plus_upload = False
+            else:
+                await message.reply_text("Usage: <code>/2gb on</code> or <code>/2gb off</code>", parse_mode=ParseMode.HTML)
+                return
+
+        state = "ON ✅" if config.allow_2gb_plus_upload else "OFF ❌"
+        sess_state = "Connected ✅" if config.has_premium_uploader else "Not set ❌"
+        await message.reply_text(
+            f"<b>📦 2GB+ Upload Mode:</b> <code>{state}</code>\n"
+            f"<b>👤 Premium Session:</b> <code>{sess_state}</code>\n"
+            f"<b>📏 Active Size Limit:</b> <code>{config.effective_max_file_mb} MB</code>\n"
+            f"<b>🎞 Max Quality Cap:</b> <code>{html.escape(config.max_quality.upper())}</code>",
+            parse_mode=ParseMode.HTML,
+        )
 
     @app.on_message(filters.command("status"))
     async def cmd_status(client: Client, message: Message):
@@ -604,7 +645,10 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             f"• <b>File Channel:</b> <code>{html.escape(file_ch)}</code>\n"
             f"• <b>Auto Process:</b> <code>{config.auto_process_no_results}</code>\n"
             f"• <b>Downloader Backend:</b> <code>{backend}</code>\n"
-            f"• <b>Preferred Qualities:</b> <code>{', '.join(config.preferred_qualities)}</code>"
+            f"• <b>Max Quality:</b> <code>{html.escape(config.max_quality.upper())}</code>\n"
+            f"• <b>2GB+ Upload:</b> <code>{'ON' if config.allow_2gb_plus_upload else 'OFF'}</code> (limit: <code>{config.effective_max_file_mb} MB</code>)\n"
+            f"• <b>Premium Session:</b> <code>{'Connected' if config.has_premium_uploader else 'Not set'}</code>\n"
+            f"• <b>Quality Sequence:</b> <code>{' -> '.join(config.preferred_qualities)}</code>"
         )
         await message.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -769,7 +813,7 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                 source_url=target_url,
                 output_dir=job_dir,
                 downloader_cmd=config.magnet_downloader_cmd,
-                max_file_mb=config.max_telegram_file_mb,
+                max_file_mb=config.effective_max_file_mb,
             )
             if not dl_res.success or not dl_res.files:
                 await status_msg.edit_text(
@@ -781,8 +825,10 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             target_chat = config.file_channel_id or message.chat.id
             await status_msg.edit_text(f"⬆️ Uploading {len(dl_res.files)} file(s) to <code>{target_chat}</code>...", parse_mode=ParseMode.HTML)
             for fpath in dl_res.files:
-                caption = f"<b>📁 {html.escape(fpath.name)}</b>\n<b>Size:</b> {_format_size(fpath.stat().st_size)}\n<b>Backend:</b> <code>{html.escape(dl_res.backend)}</code>"
-                await _upload_file_to_channel(client, target_chat, fpath, None, caption)
+                fsize = fpath.stat().st_size if fpath.exists() else 0
+                up_client = (config.premium_client or client) if (fsize > 2000 * 1024 * 1024 and config.allow_2gb_plus_upload and config.has_premium_uploader) else client
+                caption = f"<b>🎬 {html.escape(format_af_release_name(fpath.name))}</b>\n<blockquote><b>📦 Size:</b> <code>{_format_size(fsize)}</code>\n<b>⚡ Backend:</b> <code>{html.escape(dl_res.backend)}</code></blockquote>"
+                await _upload_file_to_channel(up_client, target_chat, fpath, None, caption)
             await status_msg.edit_text(f"✅ Uploaded {len(dl_res.files)} file(s) via <code>{html.escape(dl_res.backend)}</code>.", parse_mode=ParseMode.HTML)
         finally:
             if config.delete_after_upload and job_dir.exists():
