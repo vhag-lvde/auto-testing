@@ -772,59 +772,100 @@ def real_debrid(url: str, tor=False):
 
     def __addMagnet(magnet):
         cget = create_scraper().request
-        hash_ = search(r"(?<=xt=urn:btih:)[a-zA-Z0-9]+", magnet).group(0)
-        resp = cget(
-            "GET",
-            f"https://api.real-debrid.com/rest/1.0/torrents/instantAvailability/{hash_}?auth_token={config_dict['REAL_DEBRID_API']}",
-        )
-        if resp.status_code != 200 or len(resp.json()[hash_.lower()]["rd"]) == 0:
+        token = config_dict["REAL_DEBRID_API"]
+        if not token:
             return magnet
+
         resp = cget(
             "POST",
-            f"https://api.real-debrid.com/rest/1.0/torrents/addMagnet?auth_token={config_dict['REAL_DEBRID_API']}",
+            f"https://api.real-debrid.com/rest/1.0/torrents/addMagnet?auth_token={token}",
             data={"magnet": magnet},
+            timeout=15,
         )
         if resp.status_code == 201:
             _id = resp.json()["id"]
         else:
-            raise DirectDownloadLinkException(f"ERROR: {resp.json()['error']}")
+            err = resp.json().get("error") if resp.headers.get("content-type", "").startswith("application/json") else resp.text
+            raise DirectDownloadLinkException(f"ERROR: {err}")
+
+        def _delete_torrent():
+            try:
+                cget(
+                    "DELETE",
+                    f"https://api.real-debrid.com/rest/1.0/torrents/delete/{_id}?auth_token={token}",
+                    timeout=10,
+                )
+            except Exception:
+                pass
+
         if _id:
             _file = cget(
                 "POST",
-                f"https://api.real-debrid.com/rest/1.0/torrents/selectFiles/{_id}?auth_token={config_dict['REAL_DEBRID_API']}",
+                f"https://api.real-debrid.com/rest/1.0/torrents/selectFiles/{_id}?auth_token={token}",
                 data={"files": "all"},
+                timeout=15,
             )
-            if _file.status_code != 204:
-                raise DirectDownloadLinkException(f"ERROR: {resp.json()['error']}")
+            if _file.status_code not in (202, 204):
+                _delete_torrent()
+                raise DirectDownloadLinkException(f"ERROR: Real-Debrid selectFiles HTTP {_file.status_code}")
 
+        max_wait = int(os.getenv("RD_WAIT_SECONDS", "25") or "25")
+        waited = 0.0
         contents = {"links": []}
-        while len(contents["links"]) == 0:
+        while len(contents.get("links") or []) == 0:
             _res = cget(
                 "GET",
-                f"https://api.real-debrid.com/rest/1.0/torrents/info/{_id}?auth_token={config_dict['REAL_DEBRID_API']}",
+                f"https://api.real-debrid.com/rest/1.0/torrents/info/{_id}?auth_token={token}",
+                timeout=15,
             )
             if _res.status_code == 200:
                 contents = _res.json()
             else:
-                raise DirectDownloadLinkException(f"ERROR: {_res.json()['error']}")
-            sleep(0.5)
+                _delete_torrent()
+                raise DirectDownloadLinkException(f"ERROR: {_res.json().get('error', _res.status_code)}")
+
+            status = (contents.get("status") or "").lower()
+            if status in {"magnet_error", "error", "virus", "dead"}:
+                _delete_torrent()
+                raise DirectDownloadLinkException(f"ERROR: Real-Debrid torrent status: {status}")
+
+            if contents.get("links"):
+                break
+            if waited >= max_wait:
+                _delete_torrent()
+                return magnet
+            sleep(1.5)
+            waited += 1.5
 
         details = {
             "contents": [],
-            "title": contents["original_filename"],
-            "total_size": contents["bytes"],
+            "title": contents.get("original_filename") or "torrent",
+            "total_size": contents.get("bytes") or 0,
         }
 
-        for file_info, link in zip(contents["files"], contents["links"]):
-            link_info = __unrestrict(link, tor=True)
-            item = {
-                "path": path.join(
-                    details["title"], path.dirname(file_info["path"]).lstrip("/")
-                ),
+        selected_files = [f for f in (contents.get("files") or []) if f.get("selected") == 1] or (contents.get("files") or [])
+        links = contents.get("links") or []
+        if len(links) == 1 and selected_files:
+            largest = max(selected_files, key=lambda x: x.get("bytes") or 0)
+            link_info = __unrestrict(links[0], tor=True)
+            details["contents"].append({
+                "path": path.join(details["title"], path.dirname(largest.get("path", "")).lstrip("/")),
                 "filename": unquote(link_info[0]),
                 "url": link_info[1],
-            }
-            details["contents"].append(item)
+                "bytes": largest.get("bytes") or 0,
+            })
+        else:
+            for file_info, link in zip(selected_files, links):
+                link_info = __unrestrict(link, tor=True)
+                item = {
+                    "path": path.join(
+                        details["title"], path.dirname(file_info.get("path", "")).lstrip("/")
+                    ),
+                    "filename": unquote(link_info[0]),
+                    "url": link_info[1],
+                    "bytes": file_info.get("bytes") or 0,
+                }
+                details["contents"].append(item)
         return details
 
     try:
