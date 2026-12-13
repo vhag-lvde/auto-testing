@@ -4,6 +4,7 @@ Searches BookMyShow, downloads the `xxlarge` poster image (with xlarge fallback)
 stores the full image locally, and prepares a Telegram-compliant thumbnail JPEG.
 """
 
+import os
 import re
 from pathlib import Path
 
@@ -26,6 +27,8 @@ def _safe_slug(text: str, max_len: int = 60) -> str:
 
 
 def _download_bytes(url: str, timeout: int = 20) -> bytes:
+    proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -35,17 +38,22 @@ def _download_bytes(url: str, timeout: int = 20) -> bytes:
     }
     if _cffi_requests is not None:
         session = _cffi_requests.Session(impersonate="chrome")
-        if CurlOpt is not None:
-            try:
-                session.curl.setopt(CurlOpt.IPRESOLVE, 1)
-                session.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
-            except Exception:
-                pass
-        resp = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
-        resp.raise_for_status()
-        return resp.content
+        try:
+            if CurlOpt is not None:
+                try:
+                    session.curl.setopt(CurlOpt.IPRESOLVE, 1)
+                    session.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
+                except Exception:
+                    pass
+            if proxies:
+                session.proxies = proxies
+            resp = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+            resp.raise_for_status()
+            return resp.content
+        finally:
+            session.close()
 
-    resp = _stdlib_requests.get(url, headers=headers, timeout=timeout)
+    resp = _stdlib_requests.get(url, headers=headers, proxies=proxies, timeout=timeout)
     resp.raise_for_status()
     return resp.content
 
