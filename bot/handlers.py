@@ -28,6 +28,7 @@ from bot.media import fetch_bms_and_save_thumbnail
 from bot.parser import NoResultRequest, is_no_result_message, parse_no_result_message
 from cinevood_extractor import fetch_cinevood, search_cinevood
 from hdhub4u_extractor import fetch_hdhub4u, search_hdhub4u
+from search_utils import extract_query_languages, score_title_match
 from tamilmv_extractor import fetch_1tamilmv
 from vegamovie import fetch_vegamovies, search_vegamovies
 
@@ -371,57 +372,99 @@ async def process_no_result_request(
         chosen_quality = chosen_tmv
         used_source = None
 
-        # 1. Try 1TamilMV magnet first if available
-        if chosen_tmv and chosen_tmv.get("magnet"):
+        req_langs = extract_query_languages(req.query)
+
+        tmv_title = (tmv_res.get("title") or ((tmv_res.get("top_match") or {}).get("title")) or "")
+        tmv_score = score_title_match(req.query, tmv_title) if chosen_tmv else 0.0
+        tmv_has_req_lang = (
+            not req_langs
+            or any(lang in f"{tmv_title} {chosen_tmv.get('quality') or ''}".lower() for lang in req_langs)
+        ) if chosen_tmv else False
+
+        http_sources = [
+            ("VegaMovies", "vegamovies_nexdrive", vega_res, vega_links, 3),
+            ("CineVood", "cinevood", cine_res, cine_links, 2),
+            ("HDHub4u", "hdhub4u", hdhub_res, hdhub_links, 1),
+        ]
+        scored_http_sources = []
+        for label, src_key, res_obj, cand_links, tie_bias in http_sources:
+            if not cand_links:
+                continue
+            src_title = res_obj.get("title") or ((res_obj.get("top_match") or {}).get("title")) or ""
+            sc = score_title_match(req.query, src_title)
+            if sc < 25.0:
+                logger.info("Skipping %s for %r due to low title match score (%.1f): %r", label, req.query, sc, src_title[:70])
+                continue
+            has_lang = not req_langs or any(lang in src_title.lower() for lang in req_langs)
+            scored_http_sources.append((has_lang, sc, tie_bias, label, src_key, cand_links))
+
+        scored_http_sources.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+
+        async def _try_1tamilmv():
+            nonlocal dl_res, used_source, chosen_quality
+            if not (chosen_tmv and chosen_tmv.get("magnet")) or tmv_score < 25.0:
+                if chosen_tmv and tmv_score < 25.0:
+                    logger.info("Skipping 1TamilMV for %r due to low match score (%.1f): %r", req.query, tmv_score, tmv_title[:70])
+                return
             logger.info("Trying 1TamilMV magnet (%s) for %r", chosen_tmv.get("quality"), req.query)
             tracker.set_source("1TamilMV", str(chosen_tmv.get("quality") or "Magnet"))
             await tracker.update(
                 f"🧲 <b>Trying 1TamilMV:</b> <code>{html.escape(req.query)}</code>...",
                 force=True,
             )
-            dl_res = await download_any(
+            res = await download_any(
                 source_url=chosen_tmv["magnet"],
                 output_dir=job_dir,
                 downloader_cmd=config.magnet_downloader_cmd,
                 max_file_mb=config.max_telegram_file_mb,
                 progress_cb=tracker.on_download_progress,
             )
-            if dl_res.success and dl_res.files:
+            dl_res = res
+            if res.success and res.files:
                 used_source = "1tamilmv"
+                chosen_quality = chosen_tmv
             else:
-                logger.warning("1TamilMV download failed for %r: %s", req.query, dl_res.error)
+                logger.warning("1TamilMV download failed for %r: %s", req.query, res.error)
 
-        # 2-4. Fallback HTTP pipelines: VegaMovies -> CineVood -> HDHub4u
-        fallback_sources = [
-            ("VegaMovies", "vegamovies_nexdrive", vega_links),
-            ("CineVood", "cinevood", cine_links),
-            ("HDHub4u", "hdhub4u", hdhub_links),
-        ]
-        for label, src_key, cand_links in fallback_sources:
-            if dl_res is not None and dl_res.success and dl_res.files:
-                break
-            for link_item in cand_links:
-                if not link_item.get("url"):
-                    continue
-                qual_label = str(link_item.get("quality") or "HD")
-                logger.info("Trying %s pipeline (%s) for %r: %s", label, qual_label, req.query, link_item["url"])
-                tracker.set_source(label, qual_label)
-                await tracker.update(
-                    f"⬇️ <b>Resolving {html.escape(label)} ({html.escape(qual_label)}):</b> <code>{html.escape(req.query)}</code>...",
-                    force=True,
-                )
-                dl_res = await download_any(
-                    source_url=link_item["url"],
-                    output_dir=job_dir,
-                    downloader_cmd=config.magnet_downloader_cmd,
-                    max_file_mb=config.max_telegram_file_mb,
-                    progress_cb=tracker.on_download_progress,
-                )
-                if dl_res.success and dl_res.files:
-                    used_source = src_key
-                    chosen_quality = {"quality": qual_label}
+        async def _try_http_sources():
+            nonlocal dl_res, used_source, chosen_quality
+            for _, _, _, label, src_key, cand_links in scored_http_sources:
+                if dl_res is not None and dl_res.success and dl_res.files:
                     break
-                logger.warning("%s candidate failed (%s): %s", label, qual_label, dl_res.error)
+                for link_item in cand_links:
+                    if not link_item.get("url"):
+                        continue
+                    qual_label = str(link_item.get("quality") or "HD")
+                    logger.info("Trying %s pipeline (%s) for %r: %s", label, qual_label, req.query, link_item["url"])
+                    tracker.set_source(label, qual_label)
+                    await tracker.update(
+                        f"⬇️ <b>Resolving {html.escape(label)} ({html.escape(qual_label)}):</b> <code>{html.escape(req.query)}</code>...",
+                        force=True,
+                    )
+                    res = await download_any(
+                        source_url=link_item["url"],
+                        output_dir=job_dir,
+                        downloader_cmd=config.magnet_downloader_cmd,
+                        max_file_mb=config.max_telegram_file_mb,
+                        progress_cb=tracker.on_download_progress,
+                    )
+                    dl_res = res
+                    if res.success and res.files:
+                        used_source = src_key
+                        chosen_quality = {"quality": qual_label}
+                        return
+                    logger.warning("%s candidate failed (%s): %s", label, qual_label, res.error)
+
+        # Prefer matching-language HTTP source ahead of wrong-language 1TamilMV when query requests a language
+        best_http_has_lang = bool(scored_http_sources and scored_http_sources[0][0])
+        if req_langs and not tmv_has_req_lang and best_http_has_lang:
+            await _try_http_sources()
+            if dl_res is None or not dl_res.success or not dl_res.files:
+                await _try_1tamilmv()
+        else:
+            await _try_1tamilmv()
+            if dl_res is None or not dl_res.success or not dl_res.files:
+                await _try_http_sources()
 
         if dl_res is None:
             logger.info("No 1TamilMV, VegaMovies, CineVood, or HDHub4u link found for %r", req.query)
