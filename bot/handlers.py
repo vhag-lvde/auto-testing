@@ -103,12 +103,11 @@ def _build_upload_naming_and_caption(
         or bms_data.get("title")
         or req.query
     )
-    clean_file_name = format_clean_release_name(str(raw_name), fallback_langs=langs)
-    af_title = f"[ AF ] {clean_file_name}"
+    clean_file_name = format_af_release_name(str(raw_name), fallback_langs=langs)
     size_line = _format_size(file_path.stat().st_size) if (file_path and file_path.exists()) else "N/A"
 
     lines = [
-        f"<b>🎬 {html.escape(af_title)}</b>",
+        f"<b>🎬 {html.escape(clean_file_name)}</b>",
         "",
         f"<blockquote><b>⚙️ Quality :</b> <code>{html.escape(quality_line)}</code>",
         f"<b>🔊 Lang    :</b> <code>{html.escape(lang_line)}</code>",
@@ -292,7 +291,7 @@ async def _upload_file_to_channel(
     thumb_arg = str(thumb_path) if (thumb_path and thumb_path.exists()) else None
     is_video = file_path.suffix.lower() in VIDEO_EXTENSIONS
     total_size = file_path.stat().st_size if file_path.exists() else 0
-    display_name = upload_file_name or format_clean_release_name(file_path.name)
+    display_name = upload_file_name or format_af_release_name(file_path.name)
 
     async def _progress(current: int, total: int):
         if progress_tracker:
@@ -846,8 +845,8 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             for fpath in dl_res.files:
                 fsize = fpath.stat().st_size if fpath.exists() else 0
                 up_client = (config.premium_client or client) if (fsize > 2000 * 1024 * 1024 and config.allow_2gb_plus_upload and config.has_premium_uploader) else client
-                clean_dl_name = format_clean_release_name(fpath.name)
-                caption = f"<b>🎬 {html.escape(f'[ AF ] {clean_dl_name}')}</b>\n<blockquote><b>📦 Size:</b> <code>{_format_size(fsize)}</code>\n<b>⚡ Backend:</b> <code>{html.escape(dl_res.backend)}</code></blockquote>"
+                clean_dl_name = format_af_release_name(fpath.name)
+                caption = f"<b>🎬 {html.escape(clean_dl_name)}</b>\n<blockquote><b>📦 Size:</b> <code>{_format_size(fsize)}</code>\n<b>⚡ Backend:</b> <code>{html.escape(dl_res.backend)}</code></blockquote>"
                 await _upload_file_to_channel(up_client, target_chat, fpath, None, caption, upload_file_name=clean_dl_name)
             await status_msg.edit_text(f"✅ Uploaded {len(dl_res.files)} file(s) via <code>{html.escape(dl_res.backend)}</code>.", parse_mode=ParseMode.HTML)
         finally:
