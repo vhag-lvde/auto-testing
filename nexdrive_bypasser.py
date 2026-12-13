@@ -109,16 +109,30 @@ def fast_head_location(url: str, referer: str | None = None, timeout: int = 6) -
     return None
 
 
+def _unwrap_dl_link(url: str | None) -> str | None:
+    if not url:
+        return None
+    val = url.strip()
+    if "dl.php" in val and "link=" in val:
+        qs = parse_qs(urlparse(val).query)
+        inner = qs.get("link", [None])[0]
+        if inner and inner.startswith("http"):
+            return inner
+        cleaned = re.sub(r"^https?://[^/]+/dl\.php\?link=", "", val)
+        if cleaned.startswith("http"):
+            return cleaned
+    return val
+
+
 def resolve_hubcloud_direct(hubcloud_url: str, referer: str = "https://vcloud.beer/") -> str | None:
     loc1 = fast_head_location(hubcloud_url, referer=referer, timeout=6)
     if loc1:
+        unwrapped1 = _unwrap_dl_link(loc1)
+        if unwrapped1 and unwrapped1 != loc1:
+            return unwrapped1
         loc2 = fast_head_location(loc1, referer=hubcloud_url, timeout=6)
         if loc2:
-            qs = parse_qs(urlparse(loc2).query)
-            direct = qs.get("link", [None])[0]
-            if not direct:
-                direct = re.sub(r"^https?://[^/]+/dl\.php\?link=", "", loc2)
-            return direct
+            return _unwrap_dl_link(loc2)
     return None
 
 
@@ -128,14 +142,12 @@ def resolve_fastdl_embed(embed_url: str, referer: str = "https://nexdrive.beer/"
         m = re.search(r'var\s+reurl\s*=\s*["\']([^"\']+)["\']', html_text)
         if m:
             reurl = m.group(1)
-            qs = parse_qs(urlparse(reurl).query)
-            direct = qs.get("link", [None])[0]
-            if not direct:
-                m2 = re.search(r'https?://video-downloads\.googleusercontent\.com/[^\s"\'<>]+', reurl)
-                if m2:
-                    direct = m2.group(0)
-            if direct:
+            direct = _unwrap_dl_link(reurl)
+            if direct and direct != reurl:
                 return direct
+            m2 = re.search(r'https?://video-downloads\.googleusercontent\.com/[^\s"\'<>]+', reurl)
+            if m2:
+                return m2.group(0)
 
         # Direct googleusercontent link or /dl.php?link= redirect (e.g. fastdl.rest)
         m_g = re.search(r'https?://video-downloads\.googleusercontent\.com/[^\s"\'<>]+', html_text)
@@ -147,6 +159,34 @@ def resolve_fastdl_embed(embed_url: str, referer: str = "https://nexdrive.beer/"
     except Exception:
         pass
     return None
+
+
+def resolve_vegadrive_url(url: str, referer: str = "https://mobilejsr.click/") -> dict:
+    """Resolve `m-drive.lol` / `vegadrive.me` pages to direct / mirror links."""
+    out = {"direct": None, "mirrors": {}}
+    try:
+        html_text = _http_get_text(url, referer=referer, timeout=10)
+        soup = BeautifulSoup(html_text, "html.parser")
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            low = href.lower()
+            if "/d/" in low and "skydrop" in low:
+                try:
+                    sky_html = _http_get_text(href, referer=url, timeout=10)
+                    m_abs = re.search(r'https?://[^"\'\s<>]*abscloud\.org/[^"\'\s<>]+', sky_html)
+                    if m_abs:
+                        out["direct"] = m_abs.group(0)
+                except Exception:
+                    pass
+            elif "/d/" in low and "gofile" in low:
+                loc = fast_head_location(href, referer=url, timeout=6)
+                out["mirrors"]["gofile"] = loc or href
+            elif "/d/" in low and "buzzheavier" in low:
+                loc = fast_head_location(href, referer=url, timeout=6)
+                out["mirrors"]["buzz"] = loc or href
+    except Exception:
+        pass
+    return out
 
 
 def extract_from_vcloud_fast(vcloud_url: str, referer: str = "https://nexdrive.beer/") -> dict:
@@ -268,7 +308,7 @@ def extract_nexdrive_page(nexdrive_url: str) -> tuple[str, bool, list[dict]]:
     is_series = False
     blocks = []
     current_heading = "Download Links"
-    supported_domains = ("vcloud", "mcloud", "fastdl", "filebee", "filepress", "vegadrive", "hubcloud", "pixeldrain", "gdflix", "hubdrive", "gdtot")
+    supported_domains = ("vcloud", "mcloud", "fastdl", "filebee", "filepress", "vegadrive", "m-drive", "hubcloud", "pixeldrain", "gdflix", "hubdrive", "gdtot")
 
     for el in content.find_all(["h3", "h4", "h5", "p"]):
         txt = el.get_text(strip=True)
@@ -338,6 +378,13 @@ def resolve_episode_block(block: dict, referer: str) -> dict:
             direct = resolve_fastdl_embed(url, referer=referer)
             if direct and not res["direct_download_url"]:
                 res["direct_download_url"] = direct
+
+        elif "m-drive" in low or "vegadrive" in low:
+            vd = resolve_vegadrive_url(url, referer=referer)
+            if vd.get("direct") and not res["direct_download_url"]:
+                res["direct_download_url"] = vd["direct"]
+            for mk, mv in (vd.get("mirrors") or {}).items():
+                res["mirrors"].setdefault(mk, mv)
 
         elif "filebee" in low or "filepress" in low:
             res["mirrors"]["filepress"] = url
