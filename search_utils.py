@@ -306,36 +306,104 @@ def has_unrequested_sequel(query: str, title: str) -> bool:
     return bool(t_nums - q_nums)
 
 
-def format_af_release_name(raw_name: str | None) -> str:
+_SITE_WATERMARK_RE = re.compile(
+    r"(?:^|[\s._\-\[\(]+)(?:"
+    r"(?:www\.)?1?tamilmv(?:\.[a-z0-9]+)*|"
+    r"1?vegamovie[sz]?(?:\.(?:tw|tv|to|cv|nl|lease|in|com|org|net)|[\s._-]*tv)?|"
+    r"hdhub4u(?:\.[a-z0-9]+)*|"
+    r"cinevood(?:\.[a-z0-9]+)*|"
+    r"nexdrive(?:\.[a-z0-9]+)*|"
+    r"mobilejsr(?:\.[a-z0-9]+)*|"
+    r"katmoviehd(?:\.[a-z0-9]+)*|"
+    r"moviesmod(?:\.[a-z0-9]+)*|"
+    r"filmyzilla(?:\.[a-z0-9]+)*|"
+    r"skymovieshd(?:\.[a-z0-9]+)*|"
+    r"mkvcinemas(?:\.[a-z0-9]+)*|"
+    r"ssrmovies(?:\.[a-z0-9]+)*"
+    r")(?=$|[\s._\-\]\)]+)",
+    re.IGNORECASE,
+)
+
+
+def format_clean_release_name(
+    raw_name: str | None,
+    fallback_langs: list[str] | None = None,
+) -> str:
     """
-    Strip site branding/domains and '.torrent' from a release filename/title and prefix with '[ AF ] '.
+    Produce a clean Telegram-friendly filename without site branding (`VegaMoviez.TV`,
+    `1TamilMV`, etc.), convert dot-separated words into spaces, format `(YYYY)`, and
+    inject missing language names (replacing vague `DUAL` tags when actual languages are known).
     """
     text = (raw_name or "").strip()
     if not text:
-        return "[ AF ] Movie"
+        return "Movie.mkv"
 
-    # Strip trailing .torrent if present
     text = re.sub(r"\.torrent$", "", text, flags=re.IGNORECASE).strip()
-
-    # Strip leading site domain prefixes like "www.1TamilMV.solar - "
+    text = re.sub(r"^\[\s*af\s*\]\s*", "", text, flags=re.IGNORECASE).strip()
     text = re.sub(r"^\s*(?:www\.)?1tamilmv\.[a-z0-9]+\s*[-–|:]\s*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"^\s*download\s+", "", text, flags=re.IGNORECASE)
 
-    # Strip release group / site domain tags before extension or standalone
-    site_re = re.compile(
-        r"(?:^|[\s._-])(?:1?vegamovie[sz]?\.(?:tw|tv|to|cv|nl|lease|in)|"
-        r"hdhub4u\.[a-z]+|cinevood\.[a-z]+|1tamilmv\.[a-z]+|nexdrive\.[a-z]+|"
-        r"mobilejsr\.[a-z]+|vegamovies\.to|vegamovies)(?=$|[\s._-])",
-        re.IGNORECASE,
-    )
-    text = site_re.sub("", text)
-    text = re.sub(r"\s*[-–]\s*(\.(?:mkv|mp4|avi|mov|webm|m4v|zip))\b", r"\1", text, flags=re.IGNORECASE)
-    text = re.sub(r"\.(\.(?:mkv|mp4|avi|mov|webm|m4v|zip))\b", r"\1", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s+", " ", text).strip(" -–|_.")
+    # Separate file extension if present
+    ext = ""
+    m_ext = re.search(r"(\.(?:mkv|mp4|avi|mov|webm|m4v|ts|zip|rar|7z))$", text, re.IGNORECASE)
+    if m_ext:
+        ext = m_ext.group(1).lower()
+        stem = text[: m_ext.start()]
+    else:
+        stem = text
 
-    # Remove leading [ AF ] if already present so we never double-prefix
-    text = re.sub(r"^\[\s*af\s*\]\s*", "", text, flags=re.IGNORECASE).strip()
-    return f"[ AF ] {text}"
+    # Strip site domains / watermarks
+    stem = _SITE_WATERMARK_RE.sub(" ", stem)
+    stem = re.sub(r"\[\s*\]|\(\s*\)", " ", stem)
+
+    # Protect codecs (`H.264`, `H.265`) ONLY if dot was originally present, and short audio/size decimals (`5.1`, `2.0`, `1.6GB`)
+    # without matching `2026.480p` (where 2026 is a 4-digit year)
+    stem = re.sub(r"\b([Hx])\.(26[45])\b", r"\1_DOT_\2", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"(?<!\d)(\d{1,2})\.(\d)(?!\d)", r"\1_DOT_\2", stem)
+    stem = stem.replace(".", " ").replace("_", " ")
+    stem = stem.replace(" DOT ", ".")
+    stem = stem.replace("_DOT_", ".")
+
+    # Normalize hyphens used as site/group separators when spaces exist around them
+    stem = re.sub(r"\s*[-–]+\s*$", "", stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" -–|_.")
+
+    # Format bare release year ` 2026 ` -> ` (2026) ` (skip if already parenthesized)
+    stem = re.sub(r"(?<!\()\b((?:19|20)\d{2})\b(?!\))", r"(\1)", stem)
+
+    # Inject language right after `(YYYY)` if filename lacks explicit language (removing vague DUAL/MULTI tag)
+    clean_fallback = [l for l in (fallback_langs or []) if l and l != "Dual Audio"]
+    existing_langs = [l for l in extract_languages_from_text(stem) if l != "Dual Audio"]
+    if not existing_langs and clean_fallback:
+        lang_tag = " + ".join(clean_fallback[:3])
+        stem = re.sub(r"\b(?:DUAL|MULTI)(?:\s+AUDIO)?\b", "", stem, flags=re.IGNORECASE)
+        stem = re.sub(r"\s+", " ", stem).strip()
+        if re.search(r"\(\d{4}\)", stem):
+            stem = re.sub(r"(\(\d{4}\))", rf"\1 {lang_tag}", stem, count=1)
+        elif re.search(r"\b(?:360p|480p|720p|1080p|2K|4K|WEB-?DL|WEBRip|HDRip|HDTC|HDTS|BluRay|BDRip|DVDRip|CAMRip)\b", stem, re.IGNORECASE):
+            stem = re.sub(
+                r"(\b(?:360p|480p|720p|1080p|2K|4K|WEB-?DL|WEBRip|HDRip|HDTC|HDTS|BluRay|BDRip|DVDRip|CAMRip)\b)",
+                rf"{lang_tag} \1",
+                stem,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        else:
+            stem = f"{stem} {lang_tag}"
+
+    stem = re.sub(r"\s+", " ", stem).strip(" -–|_.")
+    return f"{stem}{ext}"
+
+
+def format_af_release_name(
+    raw_name: str | None,
+    fallback_langs: list[str] | None = None,
+) -> str:
+    """
+    Strip site branding, fix dots/language, and prefix with `[ AF ] `.
+    """
+    clean = format_clean_release_name(raw_name, fallback_langs=fallback_langs)
+    return f"[ AF ] {clean}"
 
 
 def estimate_size_mb(text: str | None) -> float | None:
