@@ -46,3 +46,43 @@ def create_premium_client(config: BotConfig) -> Client | None:
         in_memory=True,
         no_updates=True,
     )
+
+
+def create_extra_upload_clients(config: BotConfig) -> tuple[list[Client], list[Client]]:
+    """
+    Build extra uploader clients from `EXTRA_BOT_TOKENS` and `EXTRA_SESSION_STRINGS`
+    for multi-client parallel uploads without single-token FloodWait.
+    Returns `(extra_bot_clients, extra_session_clients)`.
+    """
+    bot_clients: list[Client] = []
+    sess_clients: list[Client] = []
+    if not (config.api_id and config.api_hash):
+        return bot_clients, sess_clients
+
+    for idx, tok in enumerate(config.extra_bot_tokens, start=2):
+        bot_clients.append(
+            Client(
+                name=f"{config.session_name}_upbot_{idx}",
+                api_id=config.api_id,
+                api_hash=config.api_hash,
+                bot_token=tok,
+                workdir=str(config.workdir),
+                in_memory=True,
+                no_updates=True,
+            )
+        )
+
+    for idx, sstr in enumerate(config.extra_session_strings, start=2):
+        sess_clients.append(
+            Client(
+                name=f"{config.session_name}_upsess_{idx}",
+                api_id=config.api_id,
+                api_hash=config.api_hash,
+                session_string=sstr,
+                workdir=str(config.workdir),
+                in_memory=True,
+                no_updates=True,
+            )
+        )
+
+    return bot_clients, sess_clients
