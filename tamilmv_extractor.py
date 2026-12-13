@@ -4,6 +4,8 @@ from urllib.parse import quote_plus, urljoin
 from bs4 import BeautifulSoup
 import requests
 
+from search_utils import build_fallback_queries, score_title_match
+
 BASE_URL = "https://www.1tamilmv.fr"
 SEARCH_API_URL = f"{BASE_URL}/search/api/search.php"
 
@@ -80,17 +82,16 @@ def build_topic_url(tid: int | str, title: str = "") -> str:
     return f"{BASE_URL}/index.php?/topic/{tid}/"
 
 
-def _score_item(query: str, item: dict) -> int:
-    q_tokens = [t.lower() for t in re.findall(r"\w+", query)]
-    title_lower = (item.get("title") or "").lower()
-    score = sum(1 for tok in q_tokens if tok in title_lower)
-    if query.strip().lower() in title_lower:
-        score += 5
+def _score_item(query: str, item: dict) -> float:
+    title = item.get("title") or ""
+    base = score_title_match(query, title)
+    if base <= 0:
+        return 0.0
     if item.get("priority"):
-        score += 3
+        base += 3.0
     if item.get("is_direct"):
-        score += 2
-    return score
+        base += 2.0
+    return round(base, 2)
 
 
 def _matches_tag(tag: str | None, item: dict) -> bool:
@@ -146,6 +147,9 @@ def search_1tamilmv_api(
             continue
         tid = row.get("tid")
         title = _clean(row.get("title") or "")
+        sc = _score_item(query, row)
+        if sc < 25.0:
+            continue
         filtered.append({
             "tid": tid,
             "title": title,
@@ -156,7 +160,7 @@ def search_1tamilmv_api(
             "priority": bool(row.get("priority")),
             "is_new": bool(row.get("is_new")),
             "is_direct": bool(row.get("is_direct")),
-            "score": _score_item(query, row),
+            "score": sc,
         })
 
     filtered.sort(key=lambda x: x["score"], reverse=True)
@@ -241,6 +245,22 @@ def extract_topic_magnets(topic_url: str, referer: str | None = None) -> dict:
 def fetch_1tamilmv(query: str, tag: str | None = None) -> dict:
     search_data = search_1tamilmv_api(query=query, tag=tag)
     matches = search_data["results"]
+    if not matches:
+        for fb_q in build_fallback_queries(query):
+            try:
+                fb_data = search_1tamilmv_api(query=fb_q, tag=tag)
+                re_ranked = [
+                    {**m, "score": _score_item(query, m)}
+                    for m in (fb_data.get("results") or [])
+                ]
+                re_ranked = [m for m in re_ranked if m["score"] >= 25.0]
+                re_ranked.sort(key=lambda x: x["score"], reverse=True)
+                if re_ranked:
+                    matches = re_ranked
+                    break
+            except Exception:
+                continue
+
     if not matches:
         return {
             "found": False,
