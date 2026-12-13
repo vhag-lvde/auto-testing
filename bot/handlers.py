@@ -36,6 +36,7 @@ from search_utils import (
     extract_languages_from_text,
     extract_query_languages,
     format_af_release_name,
+    format_clean_release_name,
     score_title_match,
 )
 from tamilmv_extractor import fetch_1tamilmv
@@ -56,24 +57,14 @@ def _format_size(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def _build_upload_caption(
+def _build_upload_naming_and_caption(
     req: NoResultRequest,
     bms_info: dict,
     tmv_data: dict,
     chosen_quality: dict | None,
     file_path: Path | None = None,
-) -> str:
+) -> tuple[str, str]:
     bms_data = (bms_info.get("bms") or {}).get("data") or {}
-    raw_name = (
-        file_path.name
-        if file_path
-        else (chosen_quality or {}).get("heading")
-        or tmv_data.get("title")
-        or bms_data.get("title")
-        or req.query
-    )
-    af_title = format_af_release_name(str(raw_name))
-
     meta_blob = " ".join(
         str(x)
         for x in (
@@ -98,14 +89,22 @@ def _build_upload_caption(
         f"{file_path.name if file_path else ''} {(chosen_quality or {}).get('heading') or ''} {(chosen_quality or {}).get('post_title') or ''}"
     )
     if not langs and chosen_quality and chosen_quality.get("lang_bucket") and chosen_quality.get("lang_bucket") != "Default":
-        lang_line = str(chosen_quality["lang_bucket"])
-    elif langs:
-        lang_line = " + ".join(langs)
-    elif bms_data.get("languages"):
-        lang_line = ", ".join(str(x) for x in bms_data["languages"])
-    else:
-        lang_line = "Multi / Original"
+        langs = extract_languages_from_text(str(chosen_quality["lang_bucket"]))
+    if not langs and bms_data.get("languages"):
+        langs = [str(x).strip() for x in bms_data["languages"] if str(x).strip()]
 
+    lang_line = " + ".join(langs) if langs else "Multi / Original"
+
+    raw_name = (
+        file_path.name
+        if file_path
+        else (chosen_quality or {}).get("heading")
+        or tmv_data.get("title")
+        or bms_data.get("title")
+        or req.query
+    )
+    clean_file_name = format_clean_release_name(str(raw_name), fallback_langs=langs)
+    af_title = f"[ AF ] {clean_file_name}"
     size_line = _format_size(file_path.stat().st_size) if (file_path and file_path.exists()) else "N/A"
 
     lines = [
@@ -115,7 +114,24 @@ def _build_upload_caption(
         f"<b>🔊 Lang    :</b> <code>{html.escape(lang_line)}</code>",
         f"<b>📦 Size    :</b> <code>{html.escape(size_line)}</code></blockquote>",
     ]
-    return "\n".join(lines)[:1024]
+    return clean_file_name, "\n".join(lines)[:1024]
+
+
+def _build_upload_caption(
+    req: NoResultRequest,
+    bms_info: dict,
+    tmv_data: dict,
+    chosen_quality: dict | None,
+    file_path: Path | None = None,
+) -> str:
+    _, caption = _build_upload_naming_and_caption(
+        req=req,
+        bms_info=bms_info,
+        tmv_data=tmv_data,
+        chosen_quality=chosen_quality,
+        file_path=file_path,
+    )
+    return caption
 
 
 def _matches_channel(chat, allowed_ids: list[int | str]) -> bool:
@@ -271,19 +287,21 @@ async def _upload_file_to_channel(
     thumb_path: Path | None,
     caption: str,
     progress_tracker: _TelegramProgressTracker | None = None,
+    upload_file_name: str | None = None,
 ) -> Message | None:
     thumb_arg = str(thumb_path) if (thumb_path and thumb_path.exists()) else None
     is_video = file_path.suffix.lower() in VIDEO_EXTENSIONS
     total_size = file_path.stat().st_size if file_path.exists() else 0
+    display_name = upload_file_name or format_clean_release_name(file_path.name)
 
     async def _progress(current: int, total: int):
         if progress_tracker:
-            await progress_tracker.on_upload_progress(file_path.name, current, total or total_size)
+            await progress_tracker.on_upload_progress(display_name, current, total or total_size)
 
     if progress_tracker:
-        progress_tracker.begin_upload(file_path.name, total_size)
+        progress_tracker.begin_upload(display_name, total_size)
         await progress_tracker.update(
-            f"⬆️ <b>Uploading:</b> <code>{html.escape(file_path.name)}</code> ({_format_size(total_size)})...",
+            f"⬆️ <b>Uploading:</b> <code>{html.escape(display_name)}</code> ({_format_size(total_size)})...",
             force=True,
         )
 
@@ -294,7 +312,7 @@ async def _upload_file_to_channel(
             caption=caption,
             parse_mode=ParseMode.HTML,
             thumb=thumb_arg,
-            file_name=file_path.name,
+            file_name=display_name,
             supports_streaming=True,
             progress=_progress if progress_tracker else None,
         )
@@ -305,7 +323,7 @@ async def _upload_file_to_channel(
         caption=caption,
         parse_mode=ParseMode.HTML,
         thumb=thumb_arg,
-        file_name=file_path.name,
+        file_name=display_name,
         progress=_progress if progress_tracker else None,
     )
 
@@ -489,7 +507,7 @@ async def process_no_result_request(
                         else:
                             upload_client = client
 
-                        caption = _build_upload_caption(
+                        clean_file_name, caption = _build_upload_naming_and_caption(
                             req=req,
                             bms_info=bms_info,
                             tmv_data=meta_title,
@@ -498,7 +516,7 @@ async def process_no_result_request(
                         )
                         logger.info(
                             "Uploading %s (%s, premium=%s) to chat_id=%s for %r",
-                            file_path.name,
+                            clean_file_name,
                             _format_size(file_size),
                             needs_premium,
                             target_chat,
@@ -512,6 +530,7 @@ async def process_no_result_request(
                                 thumb_path=thumb_path,
                                 caption=caption,
                                 progress_tracker=tracker,
+                                upload_file_name=clean_file_name,
                             )
                         except Exception as exc:
                             logger.exception(
@@ -827,8 +846,9 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             for fpath in dl_res.files:
                 fsize = fpath.stat().st_size if fpath.exists() else 0
                 up_client = (config.premium_client or client) if (fsize > 2000 * 1024 * 1024 and config.allow_2gb_plus_upload and config.has_premium_uploader) else client
-                caption = f"<b>🎬 {html.escape(format_af_release_name(fpath.name))}</b>\n<blockquote><b>📦 Size:</b> <code>{_format_size(fsize)}</code>\n<b>⚡ Backend:</b> <code>{html.escape(dl_res.backend)}</code></blockquote>"
-                await _upload_file_to_channel(up_client, target_chat, fpath, None, caption)
+                clean_dl_name = format_clean_release_name(fpath.name)
+                caption = f"<b>🎬 {html.escape(f'[ AF ] {clean_dl_name}')}</b>\n<blockquote><b>📦 Size:</b> <code>{_format_size(fsize)}</code>\n<b>⚡ Backend:</b> <code>{html.escape(dl_res.backend)}</code></blockquote>"
+                await _upload_file_to_channel(up_client, target_chat, fpath, None, caption, upload_file_name=clean_dl_name)
             await status_msg.edit_text(f"✅ Uploaded {len(dl_res.files)} file(s) via <code>{html.escape(dl_res.backend)}</code>.", parse_mode=ParseMode.HTML)
         finally:
             if config.delete_after_upload and job_dir.exists():
