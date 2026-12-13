@@ -24,6 +24,8 @@ logger = logging.getLogger("vegamovies.hdhub4u")
 from bs4 import BeautifulSoup
 import requests as _stdlib_requests
 
+from search_utils import rank_search_results, score_title_match
+
 try:
     from curl_cffi import CurlOpt
     from curl_cffi import requests as _cffi_requests
@@ -146,25 +148,8 @@ def _discover_search_proxy_url(origin: str) -> str | None:
     return None
 
 
-def _score_title_match(query: str, title: str) -> int:
-    q_clean = re.sub(r"[^\w]+", " ", (query or "").lower()).strip()
-    t_clean = re.sub(r"[^\w]+", " ", (title or "").lower()).strip()
-    if not q_clean or not t_clean:
-        return 0
-    # Strip HDHub4u boilerplate suffixes when scoring
-    t_head = re.split(r"\s+(?:web-dl|bluray|hdrip|hdtc|pre-dvd|season|480p|720p|1080p|4k)\b", t_clean, maxsplit=1)[0]
-    t_compact = re.sub(r"\s+", "", t_head)
-    q_compact = re.sub(r"\s+", "", q_clean)
-
-    score = 0
-    if q_clean in t_head or q_compact in t_compact:
-        score += 10
-    tokens = [tok for tok in q_clean.split() if tok]
-    if tokens and all(re.search(rf"\b{re.escape(tok)}\b", t_head) for tok in tokens):
-        score += 6
-    elif tokens and all(tok in t_head for tok in tokens):
-        score += 3
-    return score
+def _score_title_match(query: str, title: str) -> float:
+    return score_title_match(query, title)
 
 
 def detect_quality(text: str) -> str:
@@ -235,11 +220,12 @@ def search_hdhub4u(
                     "director": doc.get("director") or [],
                 }
             )
+        ranked = rank_search_results(q, results)
         return {
             "found": total_found,
             "page": page,
             "base_url": origin,
-            "results": results,
+            "results": ranked,
         }
 
     # Fallback: scrape homepage recent cards ONLY with strict title relevance scoring
