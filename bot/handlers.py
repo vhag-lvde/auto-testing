@@ -22,6 +22,7 @@ from bot.downloader import (
     get_active_downloader_backend,
     pick_best_magnet,
     pick_best_vegamovies_link,
+    pick_ordered_vegamovies_links,
 )
 from bot.media import fetch_bms_and_save_thumbnail
 from bot.parser import NoResultRequest, is_no_result_message, parse_no_result_message
@@ -212,10 +213,26 @@ async def process_no_result_request(
             logger.warning("HDHub4u search error for %r: %s", req.query, hdhub_res)
             hdhub_res = {"found": False, "links": [], "matches": []}
 
-        chosen_tmv = pick_best_magnet(tmv_res.get("qualities") or [], config.preferred_qualities)
-        chosen_vega = pick_best_vegamovies_link(vega_res.get("links") or [], config.preferred_qualities)
-        chosen_cine = pick_best_vegamovies_link(cine_res.get("links") or [], config.preferred_qualities)
-        chosen_hdhub = pick_best_vegamovies_link(hdhub_res.get("links") or [], config.preferred_qualities)
+        chosen_tmv = pick_best_magnet(
+            tmv_res.get("qualities") or [],
+            config.preferred_qualities,
+            max_file_mb=config.max_telegram_file_mb,
+        )
+        vega_links = pick_ordered_vegamovies_links(
+            vega_res.get("links") or [],
+            config.preferred_qualities,
+            max_file_mb=config.max_telegram_file_mb,
+        )
+        cine_links = pick_ordered_vegamovies_links(
+            cine_res.get("links") or [],
+            config.preferred_qualities,
+            max_file_mb=config.max_telegram_file_mb,
+        )
+        hdhub_links = pick_ordered_vegamovies_links(
+            hdhub_res.get("links") or [],
+            config.preferred_qualities,
+            max_file_mb=config.max_telegram_file_mb,
+        )
         thumb_path: Path | None = bms_info.get("telegram_thumb_path") or bms_info.get("saved_image_path")
 
         dl_res = None
@@ -233,60 +250,77 @@ async def process_no_result_request(
             )
             if dl_res.success and dl_res.files:
                 used_source = "1tamilmv"
+            else:
+                logger.warning("1TamilMV download failed for %r: %s", req.query, dl_res.error)
 
         # 2. Fallback: VegaMovies -> NexDrive -> WZML direct download
-        if (dl_res is None or not dl_res.success or not dl_res.files) and chosen_vega and chosen_vega.get("url"):
-            logger.info(
-                "Trying VegaMovies -> NexDrive pipeline (%s) for %r: %s",
-                chosen_vega.get("quality"),
-                req.query,
-                chosen_vega["url"],
-            )
-            dl_res = await download_any(
-                source_url=chosen_vega["url"],
-                output_dir=job_dir,
-                downloader_cmd=config.magnet_downloader_cmd,
-                max_file_mb=config.max_telegram_file_mb,
-            )
-            if dl_res.success and dl_res.files:
-                used_source = "vegamovies_nexdrive"
-                chosen_quality = {"quality": chosen_vega.get("quality") or "HD"}
+        if dl_res is None or not dl_res.success or not dl_res.files:
+            for link_item in vega_links:
+                if not link_item.get("url"):
+                    continue
+                logger.info(
+                    "Trying VegaMovies -> NexDrive pipeline (%s) for %r: %s",
+                    link_item.get("quality"),
+                    req.query,
+                    link_item["url"],
+                )
+                dl_res = await download_any(
+                    source_url=link_item["url"],
+                    output_dir=job_dir,
+                    downloader_cmd=config.magnet_downloader_cmd,
+                    max_file_mb=config.max_telegram_file_mb,
+                )
+                if dl_res.success and dl_res.files:
+                    used_source = "vegamovies_nexdrive"
+                    chosen_quality = {"quality": link_item.get("quality") or "HD"}
+                    break
+                logger.warning("VegaMovies candidate failed (%s): %s", link_item.get("quality"), dl_res.error)
 
         # 3. Fallback: CineVood -> MobileJSR/FastDL -> WZML direct download
-        if (dl_res is None or not dl_res.success or not dl_res.files) and chosen_cine and chosen_cine.get("url"):
-            logger.info(
-                "Trying CineVood pipeline (%s) for %r: %s",
-                chosen_cine.get("quality"),
-                req.query,
-                chosen_cine["url"],
-            )
-            dl_res = await download_any(
-                source_url=chosen_cine["url"],
-                output_dir=job_dir,
-                downloader_cmd=config.magnet_downloader_cmd,
-                max_file_mb=config.max_telegram_file_mb,
-            )
-            if dl_res.success and dl_res.files:
-                used_source = "cinevood"
-                chosen_quality = {"quality": chosen_cine.get("quality") or "HD"}
+        if dl_res is None or not dl_res.success or not dl_res.files:
+            for link_item in cine_links:
+                if not link_item.get("url"):
+                    continue
+                logger.info(
+                    "Trying CineVood pipeline (%s) for %r: %s",
+                    link_item.get("quality"),
+                    req.query,
+                    link_item["url"],
+                )
+                dl_res = await download_any(
+                    source_url=link_item["url"],
+                    output_dir=job_dir,
+                    downloader_cmd=config.magnet_downloader_cmd,
+                    max_file_mb=config.max_telegram_file_mb,
+                )
+                if dl_res.success and dl_res.files:
+                    used_source = "cinevood"
+                    chosen_quality = {"quality": link_item.get("quality") or "HD"}
+                    break
+                logger.warning("CineVood candidate failed (%s): %s", link_item.get("quality"), dl_res.error)
 
         # 4. Fallback: HDHub4u -> HubCDN/HubDrive/HubCloud/GreenMotors -> WZML direct download
-        if (dl_res is None or not dl_res.success or not dl_res.files) and chosen_hdhub and chosen_hdhub.get("url"):
-            logger.info(
-                "Trying HDHub4u pipeline (%s) for %r: %s",
-                chosen_hdhub.get("quality"),
-                req.query,
-                chosen_hdhub["url"],
-            )
-            dl_res = await download_any(
-                source_url=chosen_hdhub["url"],
-                output_dir=job_dir,
-                downloader_cmd=config.magnet_downloader_cmd,
-                max_file_mb=config.max_telegram_file_mb,
-            )
-            if dl_res.success and dl_res.files:
-                used_source = "hdhub4u"
-                chosen_quality = {"quality": chosen_hdhub.get("quality") or "HD"}
+        if dl_res is None or not dl_res.success or not dl_res.files:
+            for link_item in hdhub_links:
+                if not link_item.get("url"):
+                    continue
+                logger.info(
+                    "Trying HDHub4u pipeline (%s) for %r: %s",
+                    link_item.get("quality"),
+                    req.query,
+                    link_item["url"],
+                )
+                dl_res = await download_any(
+                    source_url=link_item["url"],
+                    output_dir=job_dir,
+                    downloader_cmd=config.magnet_downloader_cmd,
+                    max_file_mb=config.max_telegram_file_mb,
+                )
+                if dl_res.success and dl_res.files:
+                    used_source = "hdhub4u"
+                    chosen_quality = {"quality": link_item.get("quality") or "HD"}
+                    break
+                logger.warning("HDHub4u candidate failed (%s): %s", link_item.get("quality"), dl_res.error)
 
         if dl_res is None:
             logger.info("No 1TamilMV, VegaMovies, CineVood, or HDHub4u link found for %r", req.query)
@@ -326,6 +360,7 @@ async def process_no_result_request(
             meta_title = vega_res
         uploaded_ids = []
         for file_path in dl_res.files:
+            file_size = file_path.stat().st_size if file_path.exists() else 0
             caption = _build_upload_caption(
                 req=req,
                 bms_info=bms_info,
@@ -333,15 +368,39 @@ async def process_no_result_request(
                 chosen_quality=chosen_quality,
                 file_path=file_path,
             )
-            sent = await _upload_file_to_channel(
-                client=client,
-                chat_id=target_chat,
-                file_path=file_path,
-                thumb_path=thumb_path,
-                caption=caption,
+            logger.info(
+                "Uploading %s (%s) to chat_id=%s for %r",
+                file_path.name,
+                _format_size(file_size),
+                target_chat,
+                req.query,
             )
+            try:
+                sent = await _upload_file_to_channel(
+                    client=client,
+                    chat_id=target_chat,
+                    file_path=file_path,
+                    thumb_path=thumb_path,
+                    caption=caption,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Telegram upload failed for %s (chat_id=%s, size=%s): %s",
+                    file_path.name,
+                    target_chat,
+                    _format_size(file_size),
+                    exc,
+                )
+                raise
             if sent:
                 uploaded_ids.append(sent.id)
+                logger.info(
+                    "Uploaded %s to chat_id=%s (msg_id=%s) for %r",
+                    file_path.name,
+                    target_chat,
+                    sent.id,
+                    req.query,
+                )
 
         return {
             "status": "uploaded",
