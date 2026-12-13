@@ -4,7 +4,7 @@ from urllib.parse import quote_plus, urljoin
 from bs4 import BeautifulSoup
 import requests
 
-from search_utils import build_fallback_queries, score_title_match
+from search_utils import build_fallback_queries, collect_multi_match_links, score_title_match
 
 BASE_URL = "https://www.1tamilmv.fr"
 SEARCH_API_URL = f"{BASE_URL}/search/api/search.php"
@@ -242,7 +242,7 @@ def extract_topic_magnets(topic_url: str, referer: str | None = None) -> dict:
     return extract_quality_magnets_from_html(html_text, final_url=final_url)
 
 
-def fetch_1tamilmv(query: str, tag: str | None = None) -> dict:
+def fetch_1tamilmv(query: str, tag: str | None = None, max_matches: int = 1) -> dict:
     search_data = search_1tamilmv_api(query=query, tag=tag)
     matches = search_data["results"]
     if not matches:
@@ -272,19 +272,21 @@ def fetch_1tamilmv(query: str, tag: str | None = None) -> dict:
         }
 
     top_match = matches[0]
-    topic_info = extract_topic_magnets(
-        top_match["url"],
-        referer=f"{BASE_URL}/search/?q={quote_plus(query.strip())}",
-    )
+    ref = f"{BASE_URL}/search/?q={quote_plus(query.strip())}"
 
+    def _extract_tmv(topic_url: str):
+        info = extract_topic_magnets(topic_url, referer=ref)
+        return info.get("page_title"), info.get("qualities") or []
+
+    page_title, all_qualities = collect_multi_match_links(query, matches, _extract_tmv, max_matches=max_matches)
     return {
         "found": True,
         "query": query,
         "tag": tag,
-        "title": topic_info["page_title"] or top_match["title"],
+        "title": page_title or top_match["title"],
         "topic_url": top_match["url"],
-        "resolved_url": topic_info["final_url"],
+        "resolved_url": top_match["url"],
         "top_match": top_match,
         "matches": matches[:5],
-        "qualities": topic_info["qualities"],
+        "qualities": all_qualities,
     }
