@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import zipfile
 
 import requests as _stdlib_requests
@@ -71,58 +71,105 @@ class DownloadResult:
     error: str | None = None
 
 
+def _estimate_size_mb(text: str | None) -> float | None:
+    if not text:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(gb|gib|mb|mib)\b", text, re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit.startswith("g"):
+        return val * 1024.0
+    return val
+
+
 def pick_best_magnet(
     qualities: list[dict],
     preferred_qualities: list[str] | None = None,
+    max_file_mb: int = 2000,
 ) -> dict | None:
     valid = [q for q in (qualities or []) if q.get("magnet")]
     if not valid:
         return None
 
+    # Filter out magnets whose stated size exceeds Telegram upload limit
+    within_limit = []
+    for item in valid:
+        est = _estimate_size_mb(item.get("quality"))
+        if est is None or max_file_mb <= 0 or est <= max_file_mb:
+            within_limit.append(item)
+
+    pool = within_limit
+    if not pool:
+        return None
     prefs = preferred_qualities or ["1080p", "720p", "480p", "2160p", "4k"]
     for pref in prefs:
-        for item in valid:
+        for item in pool:
             label = (item.get("quality") or "").lower()
             if pref in label:
                 return item
-    return valid[0]
+    return pool[0]
 
 
-def pick_best_vegamovies_link(
+def pick_ordered_vegamovies_links(
     links: list[dict],
     preferred_qualities: list[str] | None = None,
-) -> dict | None:
+    max_file_mb: int = 2000,
+) -> list[dict]:
     """
-    Pick the best single-file or episode link from VegaMovies `extract_download_links()` output.
-    Prefers non-batch links (NexDrive/VCloud/FastDL) matching `preferred_qualities`.
+    Return candidate links ordered by `preferred_qualities`, filtering out links
+    whose stated size exceeds `max_file_mb` (when a limit is set).
     """
     if not links:
-        return None
+        return []
 
     prefs = preferred_qualities or ["1080p", "720p", "480p", "2160p", "4k"]
     non_batch = [item for item in links if item.get("type") != "batch_zip"]
     pool = non_batch or links
 
-    # Prefer NexDrive / VCloud / G-Direct first within each quality tier
+    if max_file_mb > 0:
+        sized_pool = []
+        for item in pool:
+            est = _estimate_size_mb(f"{item.get('heading') or ''} {item.get('server') or ''}")
+            if est is None or est <= max_file_mb:
+                sized_pool.append(item)
+        pool = sized_pool
+
     def _rank_server(item: dict) -> int:
         url = (item.get("url") or "").lower()
         srv = (item.get("server") or "").lower()
-        if "nexdrive" in url:
+        if "nexdrive" in url or "mobilejsr" in url:
             return 0
-        if "vcloud" in url or "g-direct" in srv:
+        if "vcloud" in url or "mcloud" in url or "g-direct" in srv or "hubcdn" in url:
             return 1
-        if "fastdl" in url or "hubcloud" in url:
+        if "fastdl" in url or "hubcloud" in url or "hubdrive" in url:
             return 2
         return 3
 
+    ordered: list[dict] = []
     for pref in prefs:
         matching = [item for item in pool if pref in (item.get("quality") or "").lower()]
-        if matching:
-            matching.sort(key=_rank_server)
-            return matching[0]
+        matching.sort(key=_rank_server)
+        for item in matching:
+            if item not in ordered:
+                ordered.append(item)
 
-    pool_sorted = sorted(pool, key=_rank_server)
-    return pool_sorted[0]
+    remaining = sorted([item for item in pool if item not in ordered], key=_rank_server)
+    ordered.extend(remaining)
+    return ordered
+
+
+def pick_best_vegamovies_link(
+    links: list[dict],
+    preferred_qualities: list[str] | None = None,
+    max_file_mb: int = 2000,
+) -> dict | None:
+    """
+    Pick the best single-file or episode link matching `preferred_qualities` within `max_file_mb`.
+    """
+    ordered = pick_ordered_vegamovies_links(links, preferred_qualities=preferred_qualities, max_file_mb=max_file_mb)
+    return ordered[0] if ordered else None
 
 
 def collect_downloaded_files(output_dir: Path, max_file_mb: int = 2000) -> list[Path]:
@@ -249,9 +296,17 @@ def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, st
 
     candidates: list[tuple[str, str | None]] = []
 
+    def _unwrap(u: str) -> str:
+        if "dl.php" in u and "link=" in u:
+            inner = parse_qs(urlparse(u).query).get("link", [None])[0]
+            if inner and inner.startswith("http"):
+                return inner
+        return u
+
     def _push(item, hdr=None):
         if isinstance(item, str) and item.startswith("http"):
-            pair = (item, hdr)
+            clean_u = _unwrap(item)
+            pair = (clean_u, hdr)
             if pair not in candidates:
                 candidates.append(pair)
         elif isinstance(item, dict):
@@ -259,8 +314,10 @@ def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, st
             dict_hdr = item.get("header") or hdr
             for entry in item.get("contents") or []:
                 u = entry.get("url")
-                if u and (u, dict_hdr) not in candidates:
-                    candidates.append((u, dict_hdr))
+                if u:
+                    clean_u = _unwrap(u)
+                    if (clean_u, dict_hdr) not in candidates:
+                        candidates.append((clean_u, dict_hdr))
 
     low = target.lower()
 
@@ -444,12 +501,13 @@ async def _download_with_aria2_cli(
 
     if uri.startswith("magnet:") or uri.lower().endswith(".torrent"):
         trackers = await asyncio.to_thread(_fetch_trackers)
+        bt_stop = int(os.getenv("TORRENT_STOP_TIMEOUT", "45"))
         cmd_args.extend([
             "--seed-ratio=0",
             "--seed-time=0",
             "--bt-enable-lpd=true",
             "--bt-detach-seed-only=true",
-            "--bt-stop-timeout=180",
+            f"--bt-stop-timeout={bt_stop}",
             "--peer-id-prefix=-qB4520-",
             "--peer-agent=qBittorrent/4.5.2",
         ])
@@ -502,47 +560,52 @@ def _http_stream_download_sync(url: str, output_dir: Path, header: str | None = 
 
     max_bytes = max_file_mb * 1024 * 1024 if max_file_mb > 0 else None
 
-    def _stream_with(sess, is_cffi=False):
-        with sess.get(url, headers=req_headers, stream=True, timeout=60, allow_redirects=True) as resp:
-            resp.raise_for_status()
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "text/html" in ctype:
-                return DownloadResult(success=False, backend="http_stream", resolved_url=url, error="URL returned HTML instead of media file.")
+    def _stream_with(sess):
+        try:
+            with sess.get(url, headers=req_headers, stream=True, timeout=60, allow_redirects=True) as resp:
+                resp.raise_for_status()
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype:
+                    return DownloadResult(success=False, backend="http_stream", resolved_url=url, error="URL returned HTML instead of media file.")
 
-            filename = _infer_filename_from_response(str(resp.url), resp.headers)
-            dest = output_dir / filename
-            total = 0
-            with open(dest, "wb") as f:
-                iterator = resp.iter_content(chunk_size=1024 * 1024) if not is_cffi else resp.iter_content(chunk_size=1024 * 1024)
-                for chunk in iterator:
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if max_bytes and total > max_bytes:
-                        raise ValueError(f"File exceeds MAX_TELEGRAM_FILE_MB ({max_file_mb} MB)")
-                    f.write(chunk)
-            if dest.exists() and dest.stat().st_size > 0:
-                return DownloadResult(success=True, files=[dest], backend="http_stream", resolved_url=url)
-            return DownloadResult(success=False, backend="http_stream", resolved_url=url, error="Empty file downloaded.")
+                clen = resp.headers.get("Content-Length")
+                if max_bytes and clen and clen.isdigit() and int(clen) > max_bytes:
+                    return DownloadResult(
+                        success=False,
+                        backend="http_stream_size_limit",
+                        resolved_url=url,
+                        error=f"File size ({int(clen) / (1024 * 1024):.1f} MB) exceeds MAX_TELEGRAM_FILE_MB ({max_file_mb} MB)",
+                    )
+
+                filename = _infer_filename_from_response(str(resp.url), resp.headers)
+                dest = output_dir / filename
+                total = 0
+                with open(dest, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if max_bytes and total > max_bytes:
+                            raise ValueError(f"File exceeds MAX_TELEGRAM_FILE_MB ({max_file_mb} MB)")
+                        f.write(chunk)
+                if dest.exists() and dest.stat().st_size > 0:
+                    return DownloadResult(success=True, files=[dest], backend="http_stream", resolved_url=url)
+                return DownloadResult(success=False, backend="http_stream", resolved_url=url, error="Empty file downloaded.")
+        finally:
+            sess.close()
+
+    try:
+        return _stream_with(_stdlib_requests.Session())
+    except Exception as exc:
+        last_err = str(exc)
 
     if _cffi_requests is not None:
         try:
-            sess = _cffi_requests.Session(impersonate="chrome")
-            if CurlOpt is not None:
-                try:
-                    sess.curl.setopt(CurlOpt.IPRESOLVE, 1)
-                    sess.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
-                except Exception:
-                    pass
-            return _stream_with(sess, is_cffi=True)
+            return _stream_with(_cffi_requests.Session(impersonate="chrome"))
         except Exception as exc:
-            logger.debug("curl_cffi stream failed (%s), trying requests", exc)
+            last_err = str(exc)
 
-    try:
-        sess = _stdlib_requests.Session()
-        return _stream_with(sess, is_cffi=False)
-    except Exception as exc:
-        return DownloadResult(success=False, backend="http_stream", resolved_url=url, error=str(exc))
+    return DownloadResult(success=False, backend="http_stream", resolved_url=url, error=last_err)
 
 
 def _ytdlp_download_sync(url: str, output_dir: Path, max_file_mb: int = 2000) -> DownloadResult:
@@ -557,7 +620,10 @@ def _ytdlp_download_sync(url: str, output_dir: Path, max_file_mb: int = 2000) ->
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "noprogress": True,
     }
+    if max_file_mb > 0:
+        opts["max_filesize"] = max_file_mb * 1024 * 1024
     try:
         with YoutubeDL(opts) as ydl:
             ydl.download([url])
@@ -615,6 +681,27 @@ async def download_from_magnet(
     return aria_res
 
 
+def _check_remote_size_mb(url: str, header: str | None = None) -> float | None:
+    """Return remote Content-Length in MiB via a fast HEAD request, or None if unknown."""
+    import requests as _requests
+
+    req_headers: dict[str, str] = {"User-Agent": "Mozilla/5.0"}
+    if header:
+        for line in header.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip():
+                    req_headers[k.strip()] = v.strip()
+    try:
+        resp = _requests.head(url, headers=req_headers, allow_redirects=True, timeout=10)
+        cl = resp.headers.get("Content-Length") or resp.headers.get("content-length")
+        if cl and str(cl).isdigit():
+            return int(cl) / (1024 * 1024)
+    except Exception:
+        pass
+    return None
+
+
 async def download_direct_url(
     url: str,
     output_dir: Path,
@@ -627,6 +714,16 @@ async def download_direct_url(
     """
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    remote_mb = await asyncio.to_thread(_check_remote_size_mb, url, header)
+    if remote_mb is not None and remote_mb > max_file_mb:
+        logger.info("Skipping oversized remote URL (%.1f MiB > %d MiB): %s", remote_mb, max_file_mb, url)
+        return DownloadResult(
+            success=False,
+            error=f"Remote file too large ({remote_mb:.1f} MiB > {max_file_mb} MiB limit)",
+            backend="size_limit",
+            resolved_url=url,
+        )
+
     rpc_files = await _download_with_aria2_rpc(url, output_dir, header=header, timeout=timeout)
     if rpc_files:
         return DownloadResult(success=True, files=rpc_files, backend="aria2p_rpc", resolved_url=url)
@@ -635,15 +732,41 @@ async def download_direct_url(
         aria_res = await _download_with_aria2_cli(url, output_dir, header=header, max_file_mb=max_file_mb, timeout=timeout)
         if aria_res.success:
             return aria_res
+        if "size_limit" in (aria_res.backend or "") or (
+            aria_res.error and ("too large" in aria_res.error.lower() or "exceed" in aria_res.error.lower())
+        ):
+            return aria_res
+        # Clean up any partial oversized files left by aria2c if bigger than limit
+        max_bytes = max_file_mb * 1024 * 1024
+        for p in list(output_dir.rglob("*")):
+            if p.is_file() and p.stat().st_size > max_bytes:
+                size_mb = p.stat().st_size / (1024 * 1024)
+                p.unlink(missing_ok=True)
+                return DownloadResult(
+                    success=False,
+                    error=f"Downloaded file too large ({size_mb:.1f} MiB > {max_file_mb} MiB limit)",
+                    backend="size_limit",
+                    resolved_url=url,
+                )
 
     stream_res = await asyncio.to_thread(_http_stream_download_sync, url, output_dir, header, max_file_mb)
     if stream_res.success:
+        return stream_res
+    if stream_res.backend == "http_stream_size_limit" or (
+        stream_res.error
+        and (
+            "too large" in stream_res.error.lower()
+            or "http 4" in stream_res.error.lower()
+            or "status 4" in stream_res.error.lower()
+        )
+    ):
         return stream_res
 
     if YoutubeDL is not None:
         yt_res = await asyncio.to_thread(_ytdlp_download_sync, url, output_dir, max_file_mb)
         if yt_res.success:
             return yt_res
+        return yt_res
 
     return stream_res
 
