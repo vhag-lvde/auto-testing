@@ -15,7 +15,12 @@ load_dotenv()
 def _parse_bool(val: str | None, default: bool = False) -> bool:
     if val is None:
         return default
-    return val.strip().lower() in {"1", "true", "yes", "on"}
+    v = val.strip().lower()
+    if v in {"1", "true", "yes", "on", "enable", "enabled"}:
+        return True
+    if v in {"0", "false", "no", "off", "disable", "disabled"}:
+        return False
+    return default
 
 
 def _parse_chat_id(raw: str | None) -> int | str | None:
@@ -67,8 +72,13 @@ class BotConfig:
     thumb_dir: Path = Path("downloads/thumbs")
     workdir: Path = Path("sessions")
 
-    preferred_qualities: list[str] = field(default_factory=lambda: ["1080p", "720p", "480p", "2160p", "4k"])
+    preferred_qualities: list[str] = field(default_factory=lambda: ["360p", "480p", "720p", "1080p"])
+    max_quality: str = "1080p"
     max_telegram_file_mb: int = 2000
+    allow_2gb_plus_upload: bool = False
+    premium_session_string: str | None = None
+    max_premium_file_mb: int = 3950
+    premium_client: object | None = field(default=None, repr=False)
     magnet_downloader_cmd: str | None = None
     auto_process_no_results: bool = True
     delete_after_upload: bool = True
@@ -80,6 +90,19 @@ class BotConfig:
     def is_configured(self) -> bool:
         return bool(self.api_id and self.api_hash and (self.bot_token or self.session_string))
 
+    @property
+    def has_premium_uploader(self) -> bool:
+        return bool(self.premium_client or self.premium_session_string or self.session_string)
+
+    @property
+    def effective_max_file_mb(self) -> int:
+        if self.allow_2gb_plus_upload and self.has_premium_uploader:
+            limit = max(self.max_telegram_file_mb, self.max_premium_file_mb)
+            return min(limit, 4000)
+        if self.max_telegram_file_mb <= 0:
+            return 2000
+        return min(self.max_telegram_file_mb, 2000)
+
 
 def load_config() -> BotConfig:
     download_dir = Path(os.getenv("DOWNLOAD_DIR", "downloads")).resolve()
@@ -90,8 +113,11 @@ def load_config() -> BotConfig:
     thumb_dir.mkdir(parents=True, exist_ok=True)
     workdir.mkdir(parents=True, exist_ok=True)
 
-    pref_raw = os.getenv("PREFERRED_QUALITY", "1080p,720p,480p,2160p,4k")
+    pref_raw = os.getenv("PREFERRED_QUALITY", "360p,480p,720p,1080p")
     preferred_qualities = [p.strip().lower() for p in pref_raw.split(",") if p.strip()]
+    max_quality = (os.getenv("MAX_QUALITY") or "1080p").strip().lower()
+    premium_sess = (os.getenv("PREMIUM_SESSION_STRING") or "").strip() or None
+    allow_2gb_plus = _parse_bool(os.getenv("ALLOW_2GB_PLUS_UPLOAD"), False)
 
     return BotConfig(
         api_id=_parse_int(os.getenv("API_ID"), 0),
@@ -108,7 +134,11 @@ def load_config() -> BotConfig:
         thumb_dir=thumb_dir,
         workdir=workdir,
         preferred_qualities=preferred_qualities,
+        max_quality=max_quality,
         max_telegram_file_mb=_parse_int(os.getenv("MAX_TELEGRAM_FILE_MB"), 2000),
+        allow_2gb_plus_upload=allow_2gb_plus,
+        premium_session_string=premium_sess,
+        max_premium_file_mb=_parse_int(os.getenv("MAX_PREMIUM_FILE_MB"), 3950),
         magnet_downloader_cmd=(os.getenv("MAGNET_DOWNLOADER_CMD") or "").strip() or None,
         auto_process_no_results=_parse_bool(os.getenv("AUTO_PROCESS_NO_RESULTS"), True),
         delete_after_upload=_parse_bool(os.getenv("DELETE_AFTER_UPLOAD"), True),
