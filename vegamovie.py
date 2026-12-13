@@ -16,6 +16,8 @@ from urllib.parse import urljoin, urlparse
 import requests as _stdlib_requests
 from bs4 import BeautifulSoup
 
+from search_utils import build_fallback_queries, rank_search_results
+
 try:
     from curl_cffi import CurlOpt
     from curl_cffi import requests as _cffi_requests
@@ -89,24 +91,13 @@ def detect_quality(text: str) -> str:
     return "Other"
 
 
-def search_vegamovies(query: str, page: int = 1, base_url: str | None = None) -> dict:
-    """
-    Search VegaMovies via ts-search.php (with HTML fallback) and return matching posts.
-    """
-    q = (query or "").strip()
-    if not q:
-        return {"found": 0, "page": page, "base_url": base_url or DEFAULT_VEGAMOVIES_URL, "results": []}
-
-    origin = _resolve_origin(base_url)
-    session = _create_session()
-
+def _run_vegamovies_single_search(session, origin: str, search_term: str, page: int) -> tuple[int, list[dict]]:
     results = []
     total_found = 0
-
     try:
         resp = session.get(
             f"{origin}/ts-search.php",
-            params={"q": q, "page": page},
+            params={"q": search_term, "page": page},
             headers={"Accept": "application/json, text/plain, */*", "Referer": f"{origin}/search.html"},
             timeout=15,
         )
@@ -130,8 +121,7 @@ def search_vegamovies(query: str, page: int = 1, base_url: str | None = None) ->
                 }
             )
     except Exception:
-        # HTML fallback for older WordPress-style VegaMovies mirrors
-        resp = session.get(f"{origin}/", params={"s": q}, timeout=15, allow_redirects=True)
+        resp = session.get(f"{origin}/", params={"s": search_term}, timeout=15, allow_redirects=True)
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
         seen_urls = set()
@@ -160,9 +150,37 @@ def search_vegamovies(query: str, page: int = 1, base_url: str | None = None) ->
                 }
             )
         total_found = len(results)
+    return total_found, results
+
+
+def search_vegamovies(query: str, page: int = 1, base_url: str | None = None) -> dict:
+    """
+    Search VegaMovies via ts-search.php (with HTML + fuzzy fallback) and return ranked matching posts.
+    """
+    q = (query or "").strip()
+    if not q:
+        return {"found": 0, "page": page, "base_url": base_url or DEFAULT_VEGAMOVIES_URL, "results": []}
+
+    origin = _resolve_origin(base_url)
+    session = _create_session()
+
+    total_found, raw_results = _run_vegamovies_single_search(session, origin, q, page)
+    results = rank_search_results(q, raw_results)
+
+    if not results and page == 1:
+        for fb_q in build_fallback_queries(q):
+            try:
+                _, fb_raw = _run_vegamovies_single_search(session, origin, fb_q, 1)
+                fb_ranked = rank_search_results(q, fb_raw, min_score=30.0)
+                if fb_ranked:
+                    results = fb_ranked
+                    total_found = len(results)
+                    break
+            except Exception:
+                continue
 
     return {
-        "found": total_found,
+        "found": total_found if results else 0,
         "page": page,
         "base_url": origin,
         "results": results,
