@@ -28,7 +28,7 @@ except ImportError:
     _cffi_requests = None
 
 from hdhub4u_extractor import bypass_hdhub4u_url, extract_hdhub4u_candidate_urls
-from search_utils import build_fallback_queries, rank_search_results
+from search_utils import build_fallback_queries, collect_multi_match_links, rank_search_results
 from nexdrive_bypasser import bypass_nexdrive_url, extract_candidate_download_urls
 
 logger = logging.getLogger("vegamovies.cinevood")
@@ -359,6 +359,7 @@ def fetch_cinevood(
     url: str | None = None,
     page: int = 1,
     extract_top: bool = True,
+    max_matches: int = 1,
 ) -> dict:
     """
     Unified search + extraction helper for CineVood.
@@ -404,17 +405,14 @@ def fetch_cinevood(
     links = []
     page_title = top.get("title")
     qualities_seen = []
-    if extract_top and top.get("url"):
-        try:
-            extracted_title, links = extract_cinevood_links(top["url"])
-            if extracted_title:
-                page_title = extracted_title
-            for item in links:
-                q = item["quality"]
-                if q not in qualities_seen and q != "Other":
-                    qualities_seen.append(q)
-        except Exception:
-            links = []
+    if extract_top:
+        extracted_title, links = collect_multi_match_links(query or "", matches, extract_cinevood_links, max_matches=max_matches)
+        if extracted_title:
+            page_title = extracted_title
+        for item in links:
+            q = item["quality"]
+            if q not in qualities_seen and q != "Other":
+                qualities_seen.append(q)
 
     return {
         "found": True,
