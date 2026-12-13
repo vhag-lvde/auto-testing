@@ -153,9 +153,10 @@ def resolve_fastdl_embed(embed_url: str, referer: str = "https://nexdrive.beer/"
         m_g = re.search(r'https?://video-downloads\.googleusercontent\.com/[^\s"\'<>]+', html_text)
         if m_g:
             return m_g.group(0)
-        m_dl = re.search(r'/dl\.php\?link=([^"\'\s<>]+)', html_text)
+        m_dl = re.search(r'(?:https?://[^"\'\s<>]+)?/dl\.php\?link=([^"\'\s<>]+)', html_text)
         if m_dl:
-            return m_dl.group(1)
+            inner = _unwrap_dl_link(m_dl.group(0))
+            return inner or m_dl.group(1)
     except Exception:
         pass
     return None
@@ -281,12 +282,14 @@ def extract_from_vcloud_fast(vcloud_url: str, referer: str = "https://nexdrive.b
     m_hub = re.search(r'href=["\'](https?://[^"\']*hubcloud[^"\']+)["\']', html_tok)
     if m_hub:
         data["hubcloud_url"] = m_hub.group(1).strip()
-        if "gpdl" in data["hubcloud_url"] or "dl.php" in data["hubcloud_url"]:
-            data["google_direct_url"] = data["hubcloud_url"]
+        if "dl.php" in data["hubcloud_url"]:
+            data["google_direct_url"] = _unwrap_dl_link(data["hubcloud_url"])
         elif not data["fsl_url"]:
             direct = resolve_hubcloud_direct(data["hubcloud_url"], referer=vcloud_url)
             if direct:
-                data["google_direct_url"] = direct
+                data["google_direct_url"] = _unwrap_dl_link(direct)
+        if not data["google_direct_url"] and "gpdl" in data["hubcloud_url"]:
+            data["google_direct_url"] = data["hubcloud_url"]
 
     if not data["google_direct_url"] and data["fsl_url"]:
         data["google_direct_url"] = data["fsl_url"]
