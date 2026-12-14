@@ -25,14 +25,18 @@ BANNER_IMAGE_URL_RE = re.compile(
 )
 
 
-def _create_session() -> requests.Session:
+def _get_proxy_url() -> str | None:
+    return (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
+
+
+def _create_session(use_proxy: bool = True) -> requests.Session:
     session = requests.Session(impersonate="chrome")
     try:
         session.curl.setopt(CurlOpt.IPRESOLVE, 1)
         session.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
     except Exception:
         pass
-    proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
+    proxy_url = _get_proxy_url() if use_proxy else None
     if proxy_url:
         session.proxies = {"http": proxy_url, "https": proxy_url}
     session.headers.update(
@@ -297,6 +301,100 @@ def _fetch_html_with_headers(session: requests.Session, url: str) -> tuple[int, 
     return resp.status_code, resp.text, str(resp.url)
 
 
+def _fetch_bookmyshow_with_session(
+    session: requests.Session,
+    url: str | None = None,
+    query: str | None = None,
+    city: str = DEFAULT_CITY,
+    only_movies: bool = True,
+) -> dict:
+    matches = []
+    urls_to_try = []
+    selected_match = None
+
+    if url:
+        urls_to_try.append(url.strip())
+    elif query:
+        from search_utils import has_unrequested_sequel, score_title_match
+
+        matches = search_bookmyshow_api(
+            session=session,
+            query=query,
+            city=city,
+            only_movies=only_movies,
+        )
+        if not matches:
+            return {
+                "status": "not_found",
+                "source": "bookmyshow",
+                "query": query,
+                "city": city,
+                "message": "No matching results found in BookMyShow search API.",
+            }
+
+        scored_matches: list[tuple[float, int, dict]] = []
+        for idx, match in enumerate(matches):
+            cand_title = (match.get("title") or "").strip()
+            score = score_title_match(query, cand_title)
+            if has_unrequested_sequel(query, cand_title):
+                score -= 25.0
+            if score >= 45.0:
+                scored_matches.append((score, -idx, match))
+
+        if not scored_matches:
+            return {
+                "status": "not_found",
+                "source": "bookmyshow",
+                "query": query,
+                "city": city,
+                "message": "No BookMyShow result passed strict title matching.",
+                "matches": matches[:5],
+            }
+
+        scored_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        selected_match = scored_matches[0][2]
+        for _, _, cand in scored_matches[:2]:
+            if cand.get("city_url") and cand["city_url"] not in urls_to_try:
+                urls_to_try.append(cand["city_url"])
+            if cand.get("url") and cand["url"] not in urls_to_try:
+                urls_to_try.append(cand["url"])
+
+    last_status = None
+    last_url = None
+    details = None
+
+    for candidate in urls_to_try:
+        status_code, html_text, final_url = _fetch_html_with_headers(session, candidate)
+        last_status = status_code
+        last_url = final_url
+        if status_code == 200:
+            details = _extract_from_html(html_text, final_url)
+            if details.get("banner_xxlarge") or details.get("poster_xlarge") or details.get("title"):
+                break
+
+    if details is None:
+        return {
+            "status": "error",
+            "source": "bookmyshow",
+            "url": last_url,
+            "http_status": last_status,
+            "matches": matches,
+            "message": f"Failed to fetch movie page (HTTP {last_status}).",
+        }
+
+    if not details.get("poster_xlarge") and selected_match and selected_match.get("search_poster"):
+        details["poster_fallback"] = selected_match["search_poster"]
+
+    return {
+        "status": "success",
+        "source": "bookmyshow",
+        "query": query,
+        "city": city if query else None,
+        "data": details,
+        "matches": matches,
+    }
+
+
 def fetch_bookmyshow(
     url: str | None = None,
     query: str | None = None,
@@ -310,99 +408,51 @@ def fetch_bookmyshow(
             "message": "Provide either 'url' or 'q' (movie name).",
         }
 
-    session = _create_session()
+    proxy_configured = bool(_get_proxy_url())
+    attempts = [True, False] if proxy_configured else [False]
+    last_error = None
 
-    try:
-        matches = []
-        urls_to_try = []
-
-        if url:
-            urls_to_try.append(url.strip())
-        elif query:
-            from search_utils import has_unrequested_sequel, score_title_match
-
-            matches = search_bookmyshow_api(
+    for idx, use_proxy in enumerate(attempts):
+        session = _create_session(use_proxy=use_proxy)
+        try:
+            res = _fetch_bookmyshow_with_session(
                 session=session,
+                url=url,
                 query=query,
                 city=city,
                 only_movies=only_movies,
             )
-            if not matches:
-                return {
-                    "status": "not_found",
-                    "source": "bookmyshow",
-                    "query": query,
-                    "city": city,
-                    "message": "No matching results found in BookMyShow search API.",
-                }
-
-            scored_matches: list[tuple[float, int, dict]] = []
-            for idx, match in enumerate(matches):
-                cand_title = (match.get("title") or "").strip()
-                score = score_title_match(query, cand_title)
-                if has_unrequested_sequel(query, cand_title):
-                    score -= 25.0
-                if score >= 45.0:
-                    scored_matches.append((score, -idx, match))
-
-            if not scored_matches:
-                return {
-                    "status": "not_found",
-                    "source": "bookmyshow",
-                    "query": query,
-                    "city": city,
-                    "message": "No BookMyShow result passed strict title matching.",
-                    "matches": matches[:5],
-                }
-
-            scored_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            for _, _, cand in scored_matches[:2]:
-                if cand.get("city_url") and cand["city_url"] not in urls_to_try:
-                    urls_to_try.append(cand["city_url"])
-                if cand.get("url") and cand["url"] not in urls_to_try:
-                    urls_to_try.append(cand["url"])
-
-        last_status = None
-        last_url = None
-        details = None
-
-        for candidate in urls_to_try:
-            status_code, html_text, final_url = _fetch_html_with_headers(session, candidate)
-            last_status = status_code
-            last_url = final_url
-            if status_code == 200:
-                details = _extract_from_html(html_text, final_url)
-                if details.get("banner_xxlarge") or details.get("poster_xlarge") or details.get("title"):
-                    break
-
-        if details is None:
-            return {
+            # If proxy attempt hit 403/503/HTTP error, allow direct attempt as fallback
+            if (
+                idx == 0
+                and len(attempts) > 1
+                and res.get("status") == "error"
+                and res.get("http_status") in (403, 502, 503, None)
+            ):
+                last_error = res
+                continue
+            return res
+        except Exception as exc:
+            last_error = {
                 "status": "error",
                 "source": "bookmyshow",
-                "url": last_url,
-                "http_status": last_status,
-                "matches": matches,
-                "message": f"Failed to fetch movie page (HTTP {last_status}).",
+                "url": url,
+                "query": query,
+                "message": str(exc),
             }
+            if idx + 1 < len(attempts):
+                continue
+            return last_error
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
 
-        # Fallback poster from search API if xxlarge/xlarge wasn't in HTML
-        if not details.get("poster_xlarge") and matches and matches[0].get("search_poster"):
-            details["poster_fallback"] = matches[0]["search_poster"]
-
-        return {
-            "status": "success",
-            "source": "bookmyshow",
-            "query": query,
-            "city": city if query else None,
-            "data": details,
-            "matches": matches,
-        }
-
-    except Exception as exc:
-        return {
-            "status": "error",
-            "source": "bookmyshow",
-            "url": url,
-            "query": query,
-            "message": str(exc),
-        }
+    return last_error or {
+        "status": "error",
+        "source": "bookmyshow",
+        "url": url,
+        "query": query,
+        "message": "Unknown BookMyShow fetch error.",
+    }
