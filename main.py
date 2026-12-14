@@ -17,6 +17,7 @@ import uvicorn
 from api.index import app as fastapi_app
 from bot.client import create_bot_client, create_extra_upload_clients, create_premium_client
 from bot.config import BotConfig, load_config
+from bot.handlers import run_new_posts_watcher
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,6 +30,7 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
     bot_client = None
     bot_started = False
     extra_started_clients = []
+    watcher_task = None
 
     if run_bot:
         if config.is_configured:
@@ -91,6 +93,8 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
                 len(config.upload_clients),
                 len(config.premium_clients),
             )
+            if config.new_posts_channel_id:
+                watcher_task = asyncio.create_task(run_new_posts_watcher(bot_client, config))
         else:
             logger.warning(
                 "Telegram bot credentials missing (API_ID / API_HASH / BOT_TOKEN). "
@@ -113,6 +117,14 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
             logger.info("Bot running in standalone mode (--bot-only). Waiting for updates...")
             await idle()
     finally:
+        if watcher_task is not None and not watcher_task.done():
+            watcher_task.cancel()
+            try:
+                await watcher_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
         if bot_started and bot_client is not None:
             logger.info("Stopping cbgram Telegram bot...")
             try:
