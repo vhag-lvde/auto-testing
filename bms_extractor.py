@@ -319,6 +319,8 @@ def fetch_bookmyshow(
         if url:
             urls_to_try.append(url.strip())
         elif query:
+            from search_utils import has_unrequested_sequel, score_title_match
+
             matches = search_bookmyshow_api(
                 session=session,
                 query=query,
@@ -334,11 +336,31 @@ def fetch_bookmyshow(
                     "message": "No matching results found in BookMyShow search API.",
                 }
 
-            top = matches[0]
-            if top.get("city_url"):
-                urls_to_try.append(top["city_url"])
-            if top.get("url") and top["url"] not in urls_to_try:
-                urls_to_try.append(top["url"])
+            scored_matches: list[tuple[float, int, dict]] = []
+            for idx, match in enumerate(matches):
+                cand_title = (match.get("title") or "").strip()
+                score = score_title_match(query, cand_title)
+                if has_unrequested_sequel(query, cand_title):
+                    score -= 25.0
+                if score >= 45.0:
+                    scored_matches.append((score, -idx, match))
+
+            if not scored_matches:
+                return {
+                    "status": "not_found",
+                    "source": "bookmyshow",
+                    "query": query,
+                    "city": city,
+                    "message": "No BookMyShow result passed strict title matching.",
+                    "matches": matches[:5],
+                }
+
+            scored_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _, _, cand in scored_matches[:2]:
+                if cand.get("city_url") and cand["city_url"] not in urls_to_try:
+                    urls_to_try.append(cand["city_url"])
+                if cand.get("url") and cand["url"] not in urls_to_try:
+                    urls_to_try.append(cand["url"])
 
         last_status = None
         last_url = None
