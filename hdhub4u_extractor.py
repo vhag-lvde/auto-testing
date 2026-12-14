@@ -306,19 +306,18 @@ def search_hdhub4u(
 def extract_hdhub4u_links(url: str) -> tuple[str, list[dict]]:
     """
     Scrape an HDHub4u post page and return `(page_title, links_list)`.
+    Uses `_safe_bypass_get` (`requests` -> `cloudscraper` -> `curl_cffi` + direct/proxy fallback)
+    so BoringSSL/CDN resets on cloud IPs recover automatically.
     """
-    sess = _create_session()
+    origin = (os.getenv("HDHUB4U_BASE_URL") or DEFAULT_HDHUB4U_URL).strip().rstrip("/")
     target_url = (url or "").strip()
     try:
-        resp = sess.get(target_url, timeout=20, allow_redirects=True)
-        resp.raise_for_status()
+        resp = _safe_bypass_get(target_url, referer=f"{origin}/", timeout=20)
     except Exception:
-        origin = (os.getenv("HDHUB4U_BASE_URL") or DEFAULT_HDHUB4U_URL).strip().rstrip("/")
         parsed = urlparse(target_url)
         fallback_url = urljoin(f"{origin}/", parsed.path.lstrip("/"))
         if fallback_url != target_url:
-            resp = sess.get(fallback_url, timeout=20, allow_redirects=True)
-            resp.raise_for_status()
+            resp = _safe_bypass_get(fallback_url, referer=f"{origin}/", timeout=20)
         else:
             raise
 
