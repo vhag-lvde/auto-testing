@@ -42,6 +42,7 @@ from bot.media import (
     fetch_bms_and_save_thumbnail,
     format_duration_hhmmss,
     probe_video_duration_seconds,
+    probe_video_metadata,
 )
 from bot.parser import NoResultRequest, is_no_result_message, parse_no_result_message
 from bot.review_manager import (
@@ -221,6 +222,8 @@ async def _upload_file_to_channel(
     progress_cb=None,
     upload_file_name: str | None = None,
     duration_sec: int = 0,
+    width: int = 0,
+    height: int = 0,
 ) -> Message | None:
     thumb_arg = str(thumb_path) if (thumb_path and thumb_path.exists()) else None
     is_video = file_path.suffix.lower() in VIDEO_EXTENSIONS
@@ -234,6 +237,15 @@ async def _upload_file_to_channel(
                 await res
 
     if is_video:
+        if duration_sec <= 0 or width <= 0 or height <= 0:
+            p_dur, p_w, p_h = await asyncio.to_thread(probe_video_metadata, file_path)
+            if duration_sec <= 0:
+                duration_sec = p_dur
+            if width <= 0:
+                width = p_w
+            if height <= 0:
+                height = p_h
+
         video_kwargs: dict = {
             "chat_id": chat_id,
             "video": str(file_path),
@@ -246,6 +258,9 @@ async def _upload_file_to_channel(
         }
         if duration_sec > 0:
             video_kwargs["duration"] = int(duration_sec)
+        if width > 0 and height > 0:
+            video_kwargs["width"] = int(width)
+            video_kwargs["height"] = int(height)
         return await client.send_video(**video_kwargs)
 
     return await client.send_document(
