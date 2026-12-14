@@ -14,6 +14,7 @@ import re
 import html
 import base64
 from bms_extractor import DEFAULT_CITY, fetch_bookmyshow
+from ott_poster_extractor import SUPPORTED_OTT_PLATFORMS, fetch_ott_landscape_poster
 from cinevood_extractor import (
     bypass_cinevood_url,
     extract_cinevood_links,
@@ -646,3 +647,30 @@ def bms_endpoint(
     only_movies: bool = Query(default=True, description="Return only movie results"),
 ):
     return fetch_bookmyshow(url=url, query=q, city=city, only_movies=only_movies)
+
+
+@app.get("/poster")
+def poster_endpoint(
+    q: str = Query(..., description="Movie or series title"),
+    city: str = Query(default=DEFAULT_CITY, description="BookMyShow city slug"),
+):
+    """Priority #1: BookMyShow landscape -> Priority #2: Multi-platform OTT landscape."""
+    bms = fetch_bookmyshow(query=q, city=city, only_movies=True)
+    if bms.get("status") == "success":
+        data = bms.get("data") or {}
+        if data.get("banner_xxlarge"):
+            return {
+                "status": "success",
+                "source": "bookmyshow",
+                "platforms": ["BookMyShow"],
+                "title": data.get("title") or q,
+                "image_url": data["banner_xxlarge"],
+                "image_type": "banner_xxlarge",
+                "bms_url": data.get("url"),
+                "supported_platforms": SUPPORTED_OTT_PLATFORMS,
+            }
+    ott = fetch_ott_landscape_poster(q)
+    return {
+        **ott,
+        "supported_platforms": SUPPORTED_OTT_PLATFORMS,
+    }
