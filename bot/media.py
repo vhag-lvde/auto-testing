@@ -246,35 +246,94 @@ def fetch_bms_and_save_thumbnail(
     return result
 
 
-def probe_video_duration_seconds(video_path: Path) -> int:
-    """Return total duration of a video file in integer seconds via `ffprobe` (0 if unknown)."""
-    ffprobe_bin = shutil.which("ffprobe")
-    if not ffprobe_bin or not video_path.exists():
+def _parse_hhmmss_seconds(raw: str | None) -> int:
+    if not raw:
         return 0
+    txt = str(raw).strip()
     try:
-        proc = subprocess.run(
-            [
-                ffprobe_bin,
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(video_path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        raw = (proc.stdout or "").strip()
-        if raw:
-            val = float(raw)
-            if val > 0:
-                return int(round(val))
-    except Exception as exc:
-        logger.debug("ffprobe failed for %s: %s", video_path.name, exc)
+        val = float(txt)
+        return int(round(val)) if val > 0 else 0
+    except ValueError:
+        pass
+    m = re.match(r"^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$", txt)
+    if m:
+        return int(round(int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))))
     return 0
+
+
+def probe_video_metadata(video_path: Path) -> tuple[int, int, int]:
+    """
+    Return `(duration_seconds, width, height)` for a video file using `ffprobe`
+    with `ffmpeg -i` fallback. Ensures Telegram displays real video runtime instead of `00:00`.
+    """
+    if not video_path.exists():
+        return 0, 0, 0
+
+    duration_sec = 0
+    width = 0
+    height = 0
+
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            import json as _json
+
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    str(video_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            payload = _json.loads(proc.stdout or "{}") if proc.stdout else {}
+            fmt = payload.get("format") or {}
+            duration_sec = _parse_hhmmss_seconds(fmt.get("duration"))
+            for st in (payload.get("streams") or []):
+                if st.get("codec_type") == "video":
+                    width = int(st.get("width") or 0)
+                    height = int(st.get("height") or 0)
+                    if duration_sec <= 0:
+                        duration_sec = _parse_hhmmss_seconds(st.get("duration"))
+                    if duration_sec <= 0:
+                        tags = st.get("tags") or {}
+                        duration_sec = _parse_hhmmss_seconds(
+                            tags.get("DURATION") or tags.get("DURATION-eng") or tags.get("duration")
+                        )
+                    break
+        except Exception as exc:
+            logger.debug("ffprobe json failed for %s: %s", video_path.name, exc)
+
+    if duration_sec <= 0:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            try:
+                proc2 = subprocess.run(
+                    [ffmpeg_bin, "-i", str(video_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                m = re.search(r"Duration:\s*(\d+:\d{2}:\d{2}(?:\.\d+)?)", proc2.stderr or "")
+                if m:
+                    duration_sec = _parse_hhmmss_seconds(m.group(1))
+            except Exception:
+                pass
+
+    return max(0, duration_sec), max(0, width), max(0, height)
+
+
+def probe_video_duration_seconds(video_path: Path) -> int:
+    """Return total duration of a video file in integer seconds (0 if unknown)."""
+    dur, _, _ = probe_video_metadata(video_path)
+    return dur
 
 
 def format_duration_hhmmss(seconds: int) -> str:
