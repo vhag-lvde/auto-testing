@@ -79,53 +79,54 @@ _IGNORE_DOMAINS = (
 
 def _fetch_html(url: str, params: dict | None = None, referer: str | None = None, timeout: int = 15) -> tuple[str, str]:
     proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    proxy_list = [{"http": proxy_url, "https": proxy_url}, None] if proxy_url else [None]
     headers = dict(DEFAULT_HEADERS)
     if referer:
         headers["Referer"] = referer
 
     last_err = None
 
-    try:
-        r = _stdlib_requests.get(url, params=params, headers=headers, proxies=proxies, timeout=timeout, allow_redirects=True)
-        if r.status_code < 400:
-            return str(r.url), r.text
-        last_err = f"HTTP {r.status_code} at {url}"
-    except Exception as exc:
-        last_err = exc
+    for proxies in proxy_list:
+        if _cffi_requests is not None:
+            for custom_dns in (False, True):
+                sess = _cffi_requests.Session(impersonate="chrome")
+                try:
+                    if proxies:
+                        sess.proxies = proxies
+                    if custom_dns and CurlOpt is not None:
+                        try:
+                            sess.curl.setopt(CurlOpt.IPRESOLVE, 1)
+                            sess.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
+                        except Exception:
+                            pass
+                    r = sess.get(url, params=params, headers={"Referer": referer} if referer else {}, timeout=timeout, allow_redirects=True)
+                    if r.status_code < 400 and r.text:
+                        return str(r.url), r.text
+                    last_err = f"HTTP {r.status_code} at {url}"
+                except Exception as exc:
+                    last_err = exc
+                finally:
+                    sess.close()
 
-    if cloudscraper is not None:
         try:
-            scraper = cloudscraper.create_scraper()
-            if proxies:
-                scraper.proxies.update(proxies)
-            r = scraper.get(url, params=params, headers={"Referer": referer} if referer else {}, timeout=timeout, allow_redirects=True)
-            if r.status_code < 400:
+            r = _stdlib_requests.get(url, params=params, headers=headers, proxies=proxies, timeout=timeout, allow_redirects=True)
+            if r.status_code < 400 and r.text:
                 return str(r.url), r.text
-            last_err = f"Cloudscraper HTTP {r.status_code} at {url}"
+            last_err = f"HTTP {r.status_code} at {url}"
         except Exception as exc:
             last_err = exc
 
-    if _cffi_requests is not None:
-        for custom_dns in (False, True):
-            sess = _cffi_requests.Session(impersonate="chrome")
+        if cloudscraper is not None:
             try:
+                scraper = cloudscraper.create_scraper()
                 if proxies:
-                    sess.proxies = proxies
-                if custom_dns and CurlOpt is not None:
-                    try:
-                        sess.curl.setopt(CurlOpt.IPRESOLVE, 1)
-                        sess.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
-                    except Exception:
-                        pass
-                r = sess.get(url, params=params, headers={"Referer": referer} if referer else {}, timeout=timeout, allow_redirects=True)
-                if r.status_code < 400:
+                    scraper.proxies.update(proxies)
+                r = scraper.get(url, params=params, headers={"Referer": referer} if referer else {}, timeout=timeout, allow_redirects=True)
+                if r.status_code < 400 and r.text:
                     return str(r.url), r.text
-                last_err = f"HTTP {r.status_code} at {url}"
+                last_err = f"Cloudscraper HTTP {r.status_code} at {url}"
             except Exception as exc:
                 last_err = exc
-            finally:
-                sess.close()
 
     raise RuntimeError(str(last_err or f"Failed to fetch {url}"))
 
