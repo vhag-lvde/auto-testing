@@ -90,8 +90,12 @@ _IGNORE_DOMAINS = (
 )
 
 
-def _create_session(custom_dns: bool = False, impersonate: str = "chrome"):
-    proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
+def _create_session(custom_dns: bool = False, impersonate: str = "chrome", use_proxy: bool = True):
+    proxy_url = (
+        (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
+        if use_proxy
+        else None
+    )
     if _cffi_requests is not None:
         sess = _cffi_requests.Session(impersonate=impersonate)
         if proxy_url:
@@ -119,19 +123,29 @@ def _query_pingora_api(search_url: str, params: dict, origin: str) -> dict | Non
         "Origin": origin,
         "Referer": f"{origin}/search.html",
     }
+    has_proxy = bool((os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip())
     attempts = [
-        ("cffi_default", lambda: _create_session(custom_dns=False)),
-        ("std_requests", lambda: _stdlib_requests.Session()),
-        ("cffi_custom_dns", lambda: _create_session(custom_dns=True)),
+        ("cffi_direct", lambda: _create_session(custom_dns=False, use_proxy=False)),
+        ("cffi_direct_dns", lambda: _create_session(custom_dns=True, use_proxy=False)),
     ]
+    if has_proxy:
+        attempts.insert(0, ("cffi_proxy", lambda: _create_session(custom_dns=False, use_proxy=True)))
+
     for label, make_sess in attempts:
+        sess = None
         try:
             sess = make_sess()
             resp = sess.get(search_url, params=params, headers=headers, timeout=15)
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
-            logger.warning("HDHub4u Pingora attempt (%s) failed for %s: %s", label, search_url, exc)
+            logger.debug("HDHub4u Pingora attempt (%s) failed for %s: %s", label, search_url, exc)
+        finally:
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
     return None
 
 
@@ -415,17 +429,19 @@ def _safe_bypass_get(url: str, referer: str | None = None, timeout: int = 12):
             last_err = f"Cloudscraper {type(exc).__name__} at {url}: {exc}"
 
     cffi_headers = {"Referer": referer} if referer else {}
-    for imp, custom_dns in (("chrome", False), ("chrome124", False), ("safari17_0", False), ("chrome", True)):
-        sess = _create_session(custom_dns=custom_dns, impersonate=imp)
-        try:
-            r = sess.get(url, headers=cffi_headers, timeout=timeout, allow_redirects=True)
-            if r.status_code < 400:
-                return r
-            last_err = f"HTTP {r.status_code} ({imp}) at {url}"
-        except Exception as exc:
-            last_err = f"{type(exc).__name__} ({imp}) at {url}: {exc}"
-        finally:
-            sess.close()
+    use_proxy_opts = [True, False] if proxy_url else [False]
+    for use_proxy in use_proxy_opts:
+        for imp, custom_dns in (("chrome", False), ("chrome124", False), ("safari17_0", False), ("chrome", True)):
+            sess = _create_session(custom_dns=custom_dns, impersonate=imp, use_proxy=use_proxy)
+            try:
+                r = sess.get(url, headers=cffi_headers, timeout=timeout, allow_redirects=True)
+                if r.status_code < 400:
+                    return r
+                last_err = f"HTTP {r.status_code} ({imp}) at {url}"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__} ({imp}) at {url}: {exc}"
+            finally:
+                sess.close()
 
     raise RuntimeError(last_err or f"Failed to fetch {url}")
 
