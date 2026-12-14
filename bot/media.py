@@ -88,46 +88,126 @@ def fetch_bms_and_save_thumbnail(
     bms = fetch_bookmyshow(query=query, city=city, only_movies=True)
 
     result = {
-        "found": bms.get("status") == "success",
+        "found": False,
+        "source": None,
+        "platforms": [],
         "bms": bms,
+        "ott": None,
         "title": None,
         "image_url": None,
         "image_type": None,
+        "is_landscape": False,
         "saved_image_path": None,
         "telegram_thumb_path": None,
     }
 
-    if not result["found"]:
-        return result
-
-    data = bms.get("data") or {}
-    result["title"] = data.get("title") or query
-
-    candidates = [
+    data = bms.get("data") or {} if bms.get("status") == "success" else {}
+    bms_title = data.get("title") or query
+    bms_candidates = []
+    for label, candidate_url in (
         ("banner_xxlarge", data.get("banner_xxlarge")),
         ("poster_xlarge", data.get("poster_xlarge")),
         ("poster_fallback", data.get("poster_fallback")),
-    ]
-    chosen_type, chosen_url = next(((k, v) for k, v in candidates if v), (None, None))
-    if not chosen_url:
+    ):
+        if candidate_url:
+            bms_candidates.append((label, candidate_url))
+
+    from io import BytesIO
+    from ott_poster_extractor import fetch_ott_landscape_poster
+
+    def _inspect_image(data_bytes: bytes) -> tuple[bool, int, int]:
+        try:
+            with Image.open(BytesIO(data_bytes)) as img:
+                w, h = img.size
+                return (w > h and w >= 320 and (w / float(h)) >= 1.15), w, h
+        except Exception:
+            return False, 0, 0
+
+    def _save_result(
+        raw_bytes: bytes,
+        source_label: str,
+        chosen_url: str,
+        chosen_type: str,
+        title: str,
+        platforms: list[str],
+        is_landscape: bool,
+    ) -> dict:
+        slug = _safe_slug(title or query)
+        raw_path = thumb_dir / f"{slug}_{chosen_type}.jpg"
+        tg_thumb_path = thumb_dir / f"{slug}_tg_thumb.jpg"
+
+        raw_path.write_bytes(raw_bytes)
+        result["found"] = True
+        result["source"] = source_label
+        result["platforms"] = platforms
+        result["title"] = title
+        result["image_url"] = chosen_url
+        result["image_type"] = chosen_type
+        result["is_landscape"] = is_landscape
+        result["saved_image_path"] = raw_path
+
+        try:
+            _prepare_telegram_thumb(raw_path, tg_thumb_path)
+            result["telegram_thumb_path"] = tg_thumb_path
+        except Exception:
+            result["telegram_thumb_path"] = raw_path
         return result
 
-    result["image_url"] = chosen_url
-    result["image_type"] = chosen_type
+    portrait_backup = None
 
-    slug = _safe_slug(result["title"] or query)
-    raw_path = thumb_dir / f"{slug}_{chosen_type}.jpg"
-    tg_thumb_path = thumb_dir / f"{slug}_tg_thumb.jpg"
+    # Priority #1: BookMyShow landscape image first
+    for label, candidate_url in bms_candidates:
+        try:
+            raw_bytes = _download_bytes(candidate_url)
+            if not raw_bytes or len(raw_bytes) < 2048:
+                continue
+            is_land, _, _ = _inspect_image(raw_bytes)
+            if is_land:
+                return _save_result(
+                    raw_bytes=raw_bytes,
+                    source_label="bookmyshow",
+                    chosen_url=candidate_url,
+                    chosen_type=label,
+                    title=bms_title,
+                    platforms=["BookMyShow"],
+                    is_landscape=True,
+                )
+            if portrait_backup is None:
+                portrait_backup = (raw_bytes, label, candidate_url)
+        except Exception:
+            continue
 
-    raw_bytes = _download_bytes(chosen_url)
-    raw_path.write_bytes(raw_bytes)
-    result["saved_image_path"] = raw_path
+    # Priority #2: Multi-platform OTT landscape fallback (JustWatch India -> YouTube)
+    ott_res = fetch_ott_landscape_poster(query)
+    result["ott"] = ott_res
+    if ott_res.get("status") == "success" and ott_res.get("image_url"):
+        try:
+            raw_bytes = _download_bytes(ott_res["image_url"])
+            is_land, _, _ = _inspect_image(raw_bytes)
+            if is_land:
+                return _save_result(
+                    raw_bytes=raw_bytes,
+                    source_label=ott_res.get("source") or "ott",
+                    chosen_url=ott_res["image_url"],
+                    chosen_type="ott_landscape",
+                    title=ott_res.get("title") or query,
+                    platforms=ott_res.get("platforms") or [],
+                    is_landscape=True,
+                )
+        except Exception:
+            pass
 
-    try:
-        _prepare_telegram_thumb(raw_path, tg_thumb_path)
-        result["telegram_thumb_path"] = tg_thumb_path
-    except Exception:
-        # If Pillow cannot convert (e.g., corrupted image), still keep raw path
-        result["telegram_thumb_path"] = raw_path
+    # Final fallback: BMS portrait poster if no landscape image exists anywhere
+    if portrait_backup is not None:
+        raw_bytes, label, candidate_url = portrait_backup
+        return _save_result(
+            raw_bytes=raw_bytes,
+            source_label="bookmyshow",
+            chosen_url=candidate_url,
+            chosen_type=label,
+            title=bms_title,
+            platforms=["BookMyShow"],
+            is_landscape=False,
+        )
 
     return result
