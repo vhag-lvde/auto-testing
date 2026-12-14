@@ -48,6 +48,7 @@ try:
 except ImportError:
     YoutubeDL = None
 
+from bot.seedr_client import cleanup_seedr_cloud_sync, is_seedr_configured, seedr_fetch_direct_urls
 from bot.wzml_direct import DirectDownloadLinkException, direct_link_generator
 from cinevood_extractor import extract_cinevood_links
 from hdhub4u_extractor import bypass_hdhub4u_url, extract_hdhub4u_candidate_urls, extract_hdhub4u_links
@@ -227,6 +228,10 @@ def get_active_downloader_backend(custom_cmd: str | None = None) -> str:
     backends = []
     if custom_cmd:
         backends.append("custom_cmd")
+    if os.getenv("REAL_DEBRID_API"):
+        backends.append("real_debrid")
+    if is_seedr_configured():
+        backends.append("seedr.cc")
     if os.getenv("QBIT_HOST") and qbittorrentapi is not None:
         backends.append("qbittorrent")
     if shutil.which("aria2c"):
@@ -884,6 +889,28 @@ async def download_from_magnet(
             if res.success:
                 return res
 
+    # Try Seedr.cc cloud torrent leecher (free 2GB) if configured
+    if magnet_uri.startswith("magnet:") and is_seedr_configured():
+        seedr_lock, seedr_items, seedr_err = await seedr_fetch_direct_urls(magnet_uri, max_file_mb=max_file_mb)
+        if seedr_lock is not None:
+            try:
+                for direct_url, _, _ in seedr_items:
+                    res = await download_direct_url(
+                        direct_url,
+                        output_dir,
+                        max_file_mb=max_file_mb,
+                        timeout=timeout,
+                        progress_cb=progress_cb,
+                    )
+                    if res.success:
+                        res.backend = f"seedr+{res.backend}"
+                        return res
+            finally:
+                await asyncio.to_thread(cleanup_seedr_cloud_sync)
+                seedr_lock.release()
+        elif seedr_err:
+            logger.warning("Seedr.cc fallback skipped for magnet: %s", seedr_err)
+
     # Try qBittorrent if configured
     qbit_res = await _download_with_qbittorrent(magnet_uri, output_dir, max_file_mb=max_file_mb, timeout=timeout)
     if qbit_res is not None and qbit_res.success:
@@ -1034,6 +1061,134 @@ async def download_direct_url(
     return stream_res
 
 
+def check_free_disk_mb(path: Path) -> float:
+    """Return available disk space in MiB for `path` (or its existing parent)."""
+    target = path if path.exists() else path.parent
+    while target and not target.exists() and target.parent != target:
+        target = target.parent
+    usage = shutil.disk_usage(str(target or "."))
+    return usage.free / (1024 * 1024)
+
+
+def _expand_raw_urls_to_candidates(raw_urls: list[str]) -> list[tuple[str, str | None]]:
+    out: list[tuple[str, str | None]] = []
+
+    def _unwrap(u: str) -> str:
+        if "dl.php" in u and "link=" in u:
+            inner = parse_qs(urlparse(u).query).get("link", [None])[0]
+            if inner and inner.startswith("http"):
+                return inner
+        return u
+
+    for raw_u in raw_urls:
+        clean_raw = _unwrap_dl_url(_unwrap(raw_u))
+        if not clean_raw or "filebee" in clean_raw.lower():
+            continue
+        resolved, hdr = _try_wzml_direct(clean_raw)
+        if isinstance(resolved, str) and resolved.startswith("http"):
+            pair = (_unwrap_dl_url(resolved), hdr)
+            if pair not in out:
+                out.append(pair)
+        elif isinstance(resolved, dict) and resolved.get("contents"):
+            dict_hdr = resolved.get("header") or hdr
+            for entry in resolved["contents"]:
+                u = entry.get("url")
+                if u and u.startswith("http"):
+                    pair = (_unwrap_dl_url(u), dict_hdr)
+                    if pair not in out:
+                        out.append(pair)
+        elif clean_raw.startswith("http"):
+            pair = (clean_raw, None)
+            if pair not in out:
+                out.append(pair)
+    return out
+
+
+def resolve_episode_groups(url: str, _depth: int = 0) -> list[dict]:
+    """
+    Resolve `url` into episode groups:
+    - Single movies return `[ {"label": "Full", "urls": [...], "is_resolved": False} ]`.
+    - Multi-episode series (NexDrive/MobileJSR `episodes`) return ONE group per episode
+      so ALL episodes in the season are downloaded cleanly instead of stopping at Episode 1.
+    """
+    target = (url or "").strip()
+    if not target or _depth > 2:
+        return []
+    low = target.lower()
+
+    if any(dom in low for dom in _NEXDRIVE_DOMAINS):
+        bypass_res = bypass_nexdrive_url(target)
+        episodes = bypass_res.get("episodes") or []
+        if len(episodes) >= 2:
+            groups: list[dict] = []
+            for idx, ep in enumerate(episodes, start=1):
+                ep_urls: list[str] = []
+                for cand in (
+                    ep.get("direct_download_url"),
+                    *((ep.get("mirrors") or {}).get(k) for k in ("fsl_r2", "workers", "pixeldrain", "hubcloud", "filepress", "gdtot", "sharer")),
+                ):
+                    if isinstance(cand, str) and cand.startswith("http") and cand not in ep_urls:
+                        ep_urls.append(cand)
+                if ep_urls:
+                    ep_label = ep.get("file_title") or ep.get("heading") or f"Episode {idx}"
+                    groups.append({"label": ep_label, "raw_urls": ep_urls, "episode_index": idx})
+            if groups:
+                return groups
+
+    # Single file or non-NexDrive link -> check if WZML resolves a folder of multiple files
+    flat = resolve_download_candidates(target, _depth=_depth)
+    if not flat:
+        return []
+    return [{"label": "File", "candidates": flat, "episode_index": 1}]
+
+
+async def download_candidate_pairs(
+    candidates: list[tuple[str, str | None]],
+    output_dir: Path,
+    downloader_cmd: str | None = None,
+    max_file_mb: int = 2000,
+    timeout: int = 3600,
+    extract_zips: bool = True,
+    progress_cb: Callable[[dict], Any] | None = None,
+) -> DownloadResult:
+    """Download the first succeeding mirror from a single-file/episode candidate list."""
+    if not candidates:
+        return DownloadResult(success=False, backend="resolver", error="No downloadable candidates.")
+
+    free_mb = check_free_disk_mb(output_dir)
+    if free_mb < 300:
+        logger.warning("Low disk space (%.1f MiB free) before download into %s", free_mb, output_dir)
+
+    last_res = DownloadResult(success=False, error="All candidate mirrors failed.")
+    res = last_res
+    for cand_url, hdr in candidates:
+        if cand_url.startswith("magnet:"):
+            res = await download_from_magnet(
+                cand_url,
+                output_dir=output_dir,
+                downloader_cmd=downloader_cmd,
+                max_file_mb=max_file_mb,
+                timeout=timeout,
+                progress_cb=progress_cb,
+            )
+        else:
+            res = await download_direct_url(
+                cand_url,
+                output_dir=output_dir,
+                header=hdr,
+                max_file_mb=max_file_mb,
+                timeout=timeout,
+                progress_cb=progress_cb,
+            )
+        if res.success and res.files:
+            break
+        last_res = res
+
+    if res.success and res.files and extract_zips:
+        res.files = await asyncio.to_thread(extract_zip_videos, res.files, output_dir, max_file_mb)
+    return res
+
+
 async def download_any(
     source_url: str,
     output_dir: Path,
@@ -1045,8 +1200,8 @@ async def download_any(
 ) -> DownloadResult:
     """
     Universal WZML-X + NexDrive entrypoint:
-    Accepts magnet, .torrent, NexDrive/VCloud/HubCloud/FastDL, WZML-X supported hosters,
-    direct HTTP/HTTPS links, or yt-dlp links; resolves and downloads files into `output_dir`.
+    Accepts magnet, .torrent, NexDrive/VCloud/HubCloud/FastDL (single movie OR multi-episode series!),
+    WZML-X hosters, direct HTTP/HTTPS, or yt-dlp links.
     """
     target = (source_url or "").strip()
     if not target:
@@ -1061,37 +1216,43 @@ async def download_any(
             timeout=timeout,
             progress_cb=progress_cb,
         )
-    else:
-        candidates = await asyncio.to_thread(resolve_download_candidates, target)
-        if not candidates:
-            return DownloadResult(success=False, backend="resolver", error=f"No downloadable links resolved from {target}")
+        if res.success and res.files and extract_zips:
+            res.files = await asyncio.to_thread(extract_zip_videos, res.files, output_dir, max_file_mb)
+        return res
 
-        last_res = DownloadResult(success=False, error="All candidate mirrors failed.")
-        res = last_res
-        for cand_url, hdr in candidates:
-            if cand_url.startswith("magnet:"):
-                res = await download_from_magnet(
-                    cand_url,
-                    output_dir=output_dir,
-                    downloader_cmd=downloader_cmd,
-                    max_file_mb=max_file_mb,
-                    timeout=timeout,
-                    progress_cb=progress_cb,
-                )
-            else:
-                res = await download_direct_url(
-                    cand_url,
-                    output_dir=output_dir,
-                    header=hdr,
-                    max_file_mb=max_file_mb,
-                    timeout=timeout,
-                    progress_cb=progress_cb,
-                )
-            if res.success and res.files:
-                break
-            last_res = res
+    groups = await asyncio.to_thread(resolve_episode_groups, target)
+    if not groups:
+        return DownloadResult(success=False, backend="resolver", error=f"No downloadable links resolved from {target}")
 
-    if res.success and res.files and extract_zips:
-        res.files = await asyncio.to_thread(extract_zip_videos, res.files, output_dir, max_file_mb)
+    all_files: list[Path] = []
+    last_res = DownloadResult(success=False, error="All candidate mirrors failed.")
+    multi_ep = len(groups) > 1
 
-    return res
+    for idx, grp in enumerate(groups, start=1):
+        ep_dir = (output_dir / f"ep_{idx:02d}") if multi_ep else output_dir
+        cands = grp.get("candidates")
+        if cands is None:
+            cands = await asyncio.to_thread(_expand_raw_urls_to_candidates, grp.get("raw_urls") or [])
+        ep_res = await download_candidate_pairs(
+            cands,
+            output_dir=ep_dir,
+            downloader_cmd=downloader_cmd,
+            max_file_mb=max_file_mb,
+            timeout=timeout,
+            extract_zips=extract_zips,
+            progress_cb=progress_cb,
+        )
+        last_res = ep_res
+        if ep_res.success and ep_res.files:
+            all_files.extend(ep_res.files)
+        elif multi_ep:
+            logger.warning("Episode %d (%s) failed: %s", idx, grp.get("label"), ep_res.error)
+
+    if all_files:
+        return DownloadResult(
+            success=True,
+            files=all_files,
+            backend=last_res.backend,
+            resolved_url=last_res.resolved_url,
+        )
+    return last_res
