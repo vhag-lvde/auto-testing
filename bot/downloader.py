@@ -48,7 +48,17 @@ try:
 except ImportError:
     YoutubeDL = None
 
-from bot.seedr_client import cleanup_seedr_cloud_sync, is_seedr_configured, seedr_fetch_direct_urls
+try:
+    from bot.seedr_client import cleanup_seedr_cloud_sync, is_seedr_configured, seedr_fetch_direct_urls
+except ImportError:
+    def is_seedr_configured() -> bool:
+        return False
+
+    def cleanup_seedr_cloud_sync(*args, **kwargs):
+        return None
+
+    async def seedr_fetch_direct_urls(*args, **kwargs):
+        return None, [], "bot.seedr_client not installed"
 from bot.wzml_direct import DirectDownloadLinkException, direct_link_generator
 from cinevood_extractor import extract_cinevood_links
 from hdhub4u_extractor import bypass_hdhub4u_url, extract_hdhub4u_candidate_urls, extract_hdhub4u_links
@@ -392,26 +402,12 @@ def resolve_download_candidates(url: str, _depth: int = 0) -> list[tuple[str, st
     ):
         bypass_res = bypass_hdhub4u_url(target)
         raw_urls = extract_hdhub4u_candidate_urls(bypass_res)
-        for raw_u in raw_urls:
-            clean_raw = _unwrap_dl_url(raw_u)
-            resolved, hdr = _try_wzml_direct(clean_raw)
-            if resolved:
-                _push(resolved, hdr)
-            elif "filebee" not in clean_raw.lower():
-                _push(clean_raw, None)
-        return candidates
+        return _expand_raw_urls_to_candidates(raw_urls)
 
     if any(dom in low for dom in _NEXDRIVE_DOMAINS):
         bypass_res = bypass_nexdrive_url(target)
         raw_urls = extract_candidate_download_urls(bypass_res)
-        for raw_u in raw_urls:
-            clean_raw = _unwrap_dl_url(raw_u)
-            resolved, hdr = _try_wzml_direct(clean_raw)
-            if resolved:
-                _push(resolved, hdr)
-            elif "filebee" not in clean_raw.lower():
-                _push(clean_raw, None)
-        return candidates
+        return _expand_raw_urls_to_candidates(raw_urls)
 
     resolved, hdr = _try_wzml_direct(target)
     if resolved:
@@ -647,6 +643,7 @@ async def _download_with_aria2_cli(
         "--min-split-size=10M",
         "--check-certificate=false",
         "--content-disposition-default-utf8=true",
+        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         f"--summary-interval={3 if progress_cb else 0}",
         "--dir",
         str(output_dir),
@@ -785,6 +782,15 @@ def _http_stream_download_sync(
             return _stream_with(_cffi_requests.Session(impersonate="chrome"))
         except Exception as exc:
             last_err = str(exc)
+
+        proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip()
+        if proxy_url and ("403" in last_err or "timeout" in last_err.lower() or "connection" in last_err.lower()):
+            try:
+                p_sess = _cffi_requests.Session(impersonate="chrome")
+                p_sess.proxies = {"http": proxy_url, "https": proxy_url}
+                return _stream_with(p_sess)
+            except Exception as exc:
+                last_err = str(exc)
 
     return DownloadResult(success=False, backend="http_stream", resolved_url=url, error=last_err)
 
@@ -1048,6 +1054,9 @@ async def download_direct_url(
             "too large" in stream_res.error.lower()
             or "http 4" in stream_res.error.lower()
             or "status 4" in stream_res.error.lower()
+            or "403 client error" in stream_res.error.lower()
+            or "404 client error" in stream_res.error.lower()
+            or "403 forbidden" in stream_res.error.lower()
         )
     ):
         return stream_res
@@ -1068,6 +1077,13 @@ def check_free_disk_mb(path: Path) -> float:
         target = target.parent
     usage = shutil.disk_usage(str(target or "."))
     return usage.free / (1024 * 1024)
+
+
+def _pixeldrain_direct_fallback(url: str) -> str | None:
+    m = re.match(r"https?://pixeldrain\.(?:dev|com|net)/u/([A-Za-z0-9_-]+)", (url or "").strip(), re.IGNORECASE)
+    if m:
+        return f"https://pixeldrain.com/api/file/{m.group(1)}?download"
+    return None
 
 
 def _expand_raw_urls_to_candidates(raw_urls: list[str]) -> list[tuple[str, str | None]]:
@@ -1097,10 +1113,16 @@ def _expand_raw_urls_to_candidates(raw_urls: list[str]) -> list[tuple[str, str |
                     pair = (_unwrap_dl_url(u), dict_hdr)
                     if pair not in out:
                         out.append(pair)
-        elif clean_raw.startswith("http"):
-            pair = (clean_raw, None)
-            if pair not in out:
-                out.append(pair)
+        else:
+            px_api = _pixeldrain_direct_fallback(clean_raw)
+            if px_api:
+                pair = (px_api, None)
+                if pair not in out:
+                    out.append(pair)
+            elif clean_raw.startswith("http"):
+                pair = (clean_raw, None)
+                if pair not in out:
+                    out.append(pair)
     return out
 
 
@@ -1125,7 +1147,7 @@ def resolve_episode_groups(url: str, _depth: int = 0) -> list[dict]:
                 ep_urls: list[str] = []
                 for cand in (
                     ep.get("direct_download_url"),
-                    *((ep.get("mirrors") or {}).get(k) for k in ("fsl_r2", "workers", "pixeldrain", "hubcloud", "filepress", "gdtot", "sharer")),
+                    *((ep.get("mirrors") or {}).get(k) for k in ("fsl_r2", "workers", "pixeldrain", "hubcloud", "gofile", "buzz", "filepress", "gdtot", "sharer")),
                 ):
                     if isinstance(cand, str) and cand.startswith("http") and cand not in ep_urls:
                         ep_urls.append(cand)
