@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import time
+import base64
 from pathlib import Path
 
 from cbgram import Client, filters
@@ -23,20 +24,29 @@ from cbgram.types import (
 )
 
 from bot.config import BotConfig
+from bot.db import BotMongoStore
 from bot.downloader import (
     VIDEO_EXTENSIONS,
+    check_free_disk_mb,
     download_any,
+    download_candidate_pairs,
     get_active_downloader_backend,
     pick_best_magnet,
     pick_best_vegamovies_link,
     pick_ordered_vegamovies_links,
+    resolve_episode_groups,
+    _expand_raw_urls_to_candidates,
 )
-from bot.media import fetch_bms_and_save_thumbnail
+from bot.media import (
+    extract_video_frame_thumbnail,
+    fetch_bms_and_save_thumbnail,
+    format_duration_hhmmss,
+    probe_video_duration_seconds,
+)
 from bot.parser import NoResultRequest, is_no_result_message, parse_no_result_message
 from bot.review_manager import (
     PendingReviewJob,
     ReviewRequestManager,
-    create_placeholder_poster,
     prepare_custom_thumbnail,
 )
 from bot.site_feed import (
@@ -59,6 +69,7 @@ from search_utils import (
     extract_query_languages,
     format_af_release_name,
     format_clean_release_name,
+    normalize_text,
     score_title_match,
 )
 from tamilmv_extractor import fetch_1tamilmv
@@ -85,6 +96,7 @@ def _build_upload_naming_and_caption(
     tmv_data: dict,
     chosen_quality: dict | None,
     file_path: Path | None = None,
+    duration_sec: int = 0,
 ) -> tuple[str, str]:
     bms_data = (bms_info.get("bms") or {}).get("data") or {}
     meta_blob = " ".join(
@@ -127,13 +139,14 @@ def _build_upload_naming_and_caption(
     )
     clean_file_name = format_af_release_name(str(raw_name), fallback_langs=langs)
     size_line = _format_size(file_path.stat().st_size) if (file_path and file_path.exists()) else "N/A"
+    dur_line = format_duration_hhmmss(duration_sec) if duration_sec > 0 else None
 
     lines = [
         f"<b>🎬 {html.escape(clean_file_name)}</b>",
         "",
-        f"<blockquote><b>⚙️ Quality :</b> <code>{html.escape(quality_line)}</code>",
-        f"<b>🔊 Lang    :</b> <code>{html.escape(lang_line)}</code>",
-        f"<b>📦 Size    :</b> <code>{html.escape(size_line)}</code></blockquote>",
+        f"<blockquote><b>⚙️ Quality  :</b> <code>{html.escape(quality_line)}</code>",
+        f"<b>🔊 Lang     :</b> <code>{html.escape(lang_line)}</code>",
+        f"<b>📦 Size     :</b> <code>{html.escape(size_line)}</code>" + (f"\n<b>⏱ Duration :</b> <code>{dur_line}</code></blockquote>" if dur_line else "</blockquote>"),
     ]
     return clean_file_name, "\n".join(lines)[:1024]
 
@@ -207,6 +220,7 @@ async def _upload_file_to_channel(
     caption: str,
     progress_cb=None,
     upload_file_name: str | None = None,
+    duration_sec: int = 0,
 ) -> Message | None:
     thumb_arg = str(thumb_path) if (thumb_path and thumb_path.exists()) else None
     is_video = file_path.suffix.lower() in VIDEO_EXTENSIONS
@@ -220,16 +234,19 @@ async def _upload_file_to_channel(
                 await res
 
     if is_video:
-        return await client.send_video(
-            chat_id=chat_id,
-            video=str(file_path),
-            caption=caption,
-            parse_mode=ParseMode.HTML,
-            thumb=thumb_arg,
-            file_name=display_name,
-            supports_streaming=True,
-            progress=_progress if progress_cb else None,
-        )
+        video_kwargs: dict = {
+            "chat_id": chat_id,
+            "video": str(file_path),
+            "caption": caption,
+            "parse_mode": ParseMode.HTML,
+            "thumb": thumb_arg,
+            "file_name": display_name,
+            "supports_streaming": True,
+            "progress": _progress if progress_cb else None,
+        }
+        if duration_sec > 0:
+            video_kwargs["duration"] = int(duration_sec)
+        return await client.send_video(**video_kwargs)
 
     return await client.send_document(
         chat_id=chat_id,
@@ -369,8 +386,15 @@ async def execute_release_slots(
     target_chat: int | str,
     thumb_path: Path | None = None,
     thumb_getter=None,
+    fallback_frame_seconds: int = 2400,
 ) -> dict:
-    """Download and upload all planned release slots via multi-worker GlobalStatusManager."""
+    """
+    Download and upload all planned release slots via multi-worker GlobalStatusManager.
+    - Handles multi-episode NexDrive/MobileJSR series pages (uploads & deletes episode-by-episode).
+    - Probes video duration (`ffprobe`) and passes `duration` + `Duration` caption field.
+    - Extracts a real video frame via `ffmpeg` (`40 min` for NoResults / `90s` for `/dl`)
+      whenever neither custom thumbnail nor BMS/OTT poster exists.
+    """
     job_dir = config.download_dir / f"job_{int(time.time() * 1000)}_{req_id}"
     uploaded_ids: list[int] = []
     uploaded_qualities: list[str] = []
@@ -380,95 +404,27 @@ async def execute_release_slots(
     default_thumb: Path | None = thumb_path or bms_info.get("telegram_thumb_path") or bms_info.get("saved_image_path")
 
     try:
-        async def _run_slot(slot_idx: int, slot: dict) -> None:
-            nonlocal last_error, last_backend
-            slot_dir = job_dir / f"slot_{slot_idx}"
-            slot_lang = slot["lang_bucket"]
-            slot_res = slot["resolution"]
-            task_id = f"{req_id}_slot_{slot_idx}"
-
-            dl_res = None
-            winning_cand = None
-
-            try:
-                async with status_mgr.download_sem:
-                    first_cand = slot["candidates"][0]
-                    init_title = format_af_release_name(
-                        first_cand.get("post_title") or req.query,
-                        fallback_langs=extract_languages_from_text(slot_lang),
-                    )
-                    status_mgr.register_task(
-                        task_id,
-                        title=init_title,
-                        stage="Downloading...",
-                        source=f"{first_cand['label']} · {slot_lang} · {slot_res}",
-                        mode_tag="#Torrent » #Upload" if first_cand.get("is_torrent") else "#Direct » #Upload",
-                    )
-
-                    for cand in slot["candidates"]:
-                        logger.info(
-                            "Slot %d/%d [%s | %s | tier=%d] trying %s: %s",
-                            slot_idx,
-                            len(release_slots),
-                            slot_lang,
-                            slot_res,
-                            cand["source_tier"],
-                            cand["label"],
-                            cand["url"][:90],
-                        )
-                        status_mgr.update_task(
-                            task_id,
-                            stage="Downloading...",
-                            source=f"{cand['label']} · {slot_lang} · {slot_res}",
-                            mode_tag="#Torrent » #Upload" if cand.get("is_torrent") else "#Direct » #Upload",
-                            current=0,
-                            total=0,
-                            percent=0.0,
-                            speed_bps=0.0,
-                            eta="",
-                        )
-
-                        async def _dl_prog(payload: dict) -> None:
-                            status_mgr.update_task(
-                                task_id,
-                                stage="Downloading...",
-                                current=payload.get("current"),
-                                total=payload.get("total"),
-                                percent=payload.get("percent"),
-                                speed_bps=payload.get("speed_bps"),
-                                eta=payload.get("eta"),
-                            )
-
-                        dl_res = await download_any(
-                            source_url=cand["url"],
-                            output_dir=slot_dir,
-                            downloader_cmd=config.magnet_downloader_cmd,
-                            max_file_mb=config.effective_max_file_mb,
-                            progress_cb=_dl_prog,
-                        )
-                        last_backend = dl_res.backend
-                        if dl_res.success and dl_res.files:
-                            winning_cand = cand
-                            break
-                        last_error = dl_res.error
-                        logger.warning("%s candidate failed (%s): %s", cand["label"], slot_res, dl_res.error)
-
-                if not winning_cand or not dl_res or not dl_res.success or not dl_res.files:
-                    status_mgr.finish_task(task_id, success=False)
-                    return
-
-                meta_title = meta_map.get(winning_cand["source_key"], {})
-                chosen_info = {
-                    "quality": slot_res,
-                    "source_label": winning_cand["source_label"],
-                    "lang_bucket": slot_lang,
-                    "heading": winning_cand["heading"],
-                    "post_title": winning_cand["post_title"],
-                }
-
-                async with status_mgr.upload_sem:
-                    slot_ok = False
-                    for file_path in dl_res.files:
+        async def _upload_files_batch(
+            files: list[Path],
+            cand: dict,
+            work_dir: Path,
+            task_id: str,
+            slot_lang: str,
+            slot_res: str,
+        ) -> bool:
+            nonlocal last_error
+            meta_title = meta_map.get(cand["source_key"], {})
+            chosen_info = {
+                "quality": slot_res,
+                "source_label": cand["source_label"],
+                "lang_bucket": slot_lang,
+                "heading": cand["heading"],
+                "post_title": cand["post_title"],
+            }
+            batch_ok = False
+            async with status_mgr.upload_sem:
+                for file_path in files:
+                    try:
                         file_size = file_path.stat().st_size if file_path.exists() else 0
                         needs_premium = file_size > 2000 * 1024 * 1024
                         if needs_premium and (not config.allow_2gb_plus_upload or not config.has_premium_uploader):
@@ -479,6 +435,24 @@ async def execute_release_slots(
                             )
                             continue
 
+                        duration_sec = 0
+                        if file_path.suffix.lower() in VIDEO_EXTENSIONS:
+                            duration_sec = await asyncio.to_thread(probe_video_duration_seconds, file_path)
+
+                        active_thumb = thumb_getter() if thumb_getter else None
+                        if not (active_thumb and Path(active_thumb).exists()):
+                            active_thumb = default_thumb if (default_thumb and Path(default_thumb).exists()) else None
+                        temp_frame_thumb = None
+                        if active_thumb is None and file_path.suffix.lower() in VIDEO_EXTENSIONS:
+                            temp_frame_thumb = await asyncio.to_thread(
+                                extract_video_frame_thumbnail,
+                                file_path,
+                                work_dir / f"frame_{file_path.stem[:30]}.jpg",
+                                fallback_frame_seconds,
+                            )
+                            if temp_frame_thumb and temp_frame_thumb.exists():
+                                active_thumb = temp_frame_thumb
+
                         upload_client = status_mgr.pick_upload_client(needs_premium=needs_premium)
                         clean_file_name, caption = _build_upload_naming_and_caption(
                             req=req,
@@ -486,6 +460,7 @@ async def execute_release_slots(
                             tmv_data=meta_title,
                             chosen_quality=chosen_info,
                             file_path=file_path,
+                            duration_sec=duration_sec,
                         )
                         ul_start_ts = time.monotonic()
                         status_mgr.update_task(
@@ -511,11 +486,11 @@ async def execute_release_slots(
                                 speed_bps=cur / elapsed,
                             )
 
-                        active_thumb = (thumb_getter() if thumb_getter else None) or default_thumb
                         logger.info(
-                            "Uploading %s (%s, premium=%s) to chat_id=%s for %r",
+                            "Uploading %s (%s, dur=%ds, premium=%s) to chat_id=%s for %r",
                             clean_file_name,
                             _format_size(file_size),
+                            duration_sec,
                             needs_premium,
                             target_chat,
                             req.query,
@@ -525,10 +500,11 @@ async def execute_release_slots(
                                 client=upload_client,
                                 chat_id=target_chat,
                                 file_path=file_path,
-                                thumb_path=active_thumb,
+                                thumb_path=Path(active_thumb) if active_thumb else None,
                                 caption=caption,
                                 progress_cb=_ul_prog,
                                 upload_file_name=clean_file_name,
+                                duration_sec=duration_sec,
                             )
                         except Exception as exc:
                             logger.exception(
@@ -540,13 +516,16 @@ async def execute_release_slots(
                             )
                             last_error = str(exc)
                             continue
+                        finally:
+                            if temp_frame_thumb and temp_frame_thumb.exists():
+                                temp_frame_thumb.unlink(missing_ok=True)
 
                         if sent:
                             uploaded_ids.append(sent.id)
                             uploaded_qualities.append(f"{slot_lang}:{slot_res}")
-                            if winning_cand["source_key"] not in used_sources:
-                                used_sources.append(winning_cand["source_key"])
-                            slot_ok = True
+                            if cand["source_key"] not in used_sources:
+                                used_sources.append(cand["source_key"])
+                            batch_ok = True
                             logger.info(
                                 "Uploaded %s to chat_id=%s (msg_id=%s) for %r",
                                 clean_file_name,
@@ -554,8 +533,166 @@ async def execute_release_slots(
                                 sent.id,
                                 req.query,
                             )
+                    finally:
+                        if config.delete_after_upload and file_path.exists():
+                            file_path.unlink(missing_ok=True)
+            return batch_ok
 
-                    status_mgr.finish_task(task_id, success=slot_ok)
+        async def _run_slot(slot_idx: int, slot: dict) -> None:
+            nonlocal last_error, last_backend
+            slot_dir = job_dir / f"slot_{slot_idx}"
+            slot_lang = slot["lang_bucket"]
+            slot_res = slot["resolution"]
+            task_id = f"{req_id}_slot_{slot_idx}"
+            slot_ok = False
+
+            try:
+                first_cand = slot["candidates"][0]
+                init_title = format_af_release_name(
+                    first_cand.get("post_title") or req.query,
+                    fallback_langs=extract_languages_from_text(slot_lang),
+                )
+                status_mgr.register_task(
+                    task_id,
+                    title=init_title,
+                    stage="Resolving...",
+                    source=f"{first_cand['label']} · {slot_lang} · {slot_res}",
+                    mode_tag="#Torrent » #Upload" if first_cand.get("is_torrent") else "#Direct » #Upload",
+                )
+
+                for cand in slot["candidates"]:
+                    logger.info(
+                        "Slot %d/%d [%s | %s | tier=%d] trying %s: %s",
+                        slot_idx,
+                        len(release_slots),
+                        slot_lang,
+                        slot_res,
+                        cand["source_tier"],
+                        cand["label"],
+                        cand["url"][:90],
+                    )
+
+                    async def _dl_prog(payload: dict) -> None:
+                        status_mgr.update_task(
+                            task_id,
+                            stage="Downloading...",
+                            current=payload.get("current"),
+                            total=payload.get("total"),
+                            percent=payload.get("percent"),
+                            speed_bps=payload.get("speed_bps"),
+                            eta=payload.get("eta"),
+                        )
+
+                    # Detect multi-episode series vs single file
+                    is_magnet_url = cand["url"].startswith("magnet:") or cand["url"].lower().endswith(".torrent")
+                    ep_groups = [] if is_magnet_url else await asyncio.to_thread(resolve_episode_groups, cand["url"])
+
+                    if len(ep_groups) > 1:
+                        ep_any_ok = False
+                        for ep_idx, ep_grp in enumerate(ep_groups, start=1):
+                            ep_label = str(ep_grp.get("label") or f"EP{ep_idx:02d}")
+                            ep_dir = slot_dir / f"ep_{ep_idx:02d}"
+                            free_mb = check_free_disk_mb(ep_dir)
+                            if free_mb < 350:
+                                logger.warning("Low disk (%.1f MiB free) before Ep %d; waiting 5s...", free_mb, ep_idx)
+                                await asyncio.sleep(5)
+
+                            async with status_mgr.download_sem:
+                                status_mgr.update_task(
+                                    task_id,
+                                    title=f"{init_title} [Ep {ep_idx}/{len(ep_groups)}]",
+                                    stage="Downloading...",
+                                    source=f"{cand['label']} · Ep {ep_idx}/{len(ep_groups)} · {slot_res}",
+                                    mode_tag="#Series » #Upload",
+                                    current=0,
+                                    total=0,
+                                    percent=0.0,
+                                    speed_bps=0.0,
+                                    eta="",
+                                )
+                                cands_list = ep_grp.get("candidates")
+                                if cands_list is None:
+                                    cands_list = await asyncio.to_thread(_expand_raw_urls_to_candidates, ep_grp.get("raw_urls") or [])
+                                ep_res = await download_candidate_pairs(
+                                    cands_list,
+                                    output_dir=ep_dir,
+                                    downloader_cmd=config.magnet_downloader_cmd,
+                                    max_file_mb=config.effective_max_file_mb,
+                                    progress_cb=_dl_prog,
+                                )
+                                last_backend = ep_res.backend
+                                if not (ep_res.success and ep_res.files):
+                                    last_error = ep_res.error
+                                    logger.warning("Episode %d (%s) failed: %s", ep_idx, ep_label, ep_res.error)
+                                    continue
+
+                            ep_uploaded = await _upload_files_batch(
+                                ep_res.files,
+                                cand=cand,
+                                work_dir=ep_dir,
+                                task_id=task_id,
+                                slot_lang=slot_lang,
+                                slot_res=slot_res,
+                            )
+                            if config.delete_after_upload and ep_dir.exists():
+                                shutil.rmtree(ep_dir, ignore_errors=True)
+                            if ep_uploaded:
+                                ep_any_ok = True
+
+                        if ep_any_ok:
+                            slot_ok = True
+                            break
+                    else:
+                        async with status_mgr.download_sem:
+                            status_mgr.update_task(
+                                task_id,
+                                stage="Downloading...",
+                                source=f"{cand['label']} · {slot_lang} · {slot_res}",
+                                mode_tag="#Torrent » #Upload" if cand.get("is_torrent") else "#Direct » #Upload",
+                                current=0,
+                                total=0,
+                                percent=0.0,
+                                speed_bps=0.0,
+                                eta="",
+                            )
+                            if ep_groups and len(ep_groups) == 1:
+                                cands_list = ep_groups[0].get("candidates")
+                                if cands_list is None:
+                                    cands_list = await asyncio.to_thread(_expand_raw_urls_to_candidates, ep_groups[0].get("raw_urls") or [])
+                                dl_res = await download_candidate_pairs(
+                                    cands_list,
+                                    output_dir=slot_dir,
+                                    downloader_cmd=config.magnet_downloader_cmd,
+                                    max_file_mb=config.effective_max_file_mb,
+                                    progress_cb=_dl_prog,
+                                )
+                            else:
+                                dl_res = await download_any(
+                                    source_url=cand["url"],
+                                    output_dir=slot_dir,
+                                    downloader_cmd=config.magnet_downloader_cmd,
+                                    max_file_mb=config.effective_max_file_mb,
+                                    progress_cb=_dl_prog,
+                                )
+                            last_backend = dl_res.backend
+
+                        if dl_res.success and dl_res.files:
+                            batch_ok = await _upload_files_batch(
+                                dl_res.files,
+                                cand=cand,
+                                work_dir=slot_dir,
+                                task_id=task_id,
+                                slot_lang=slot_lang,
+                                slot_res=slot_res,
+                            )
+                            if batch_ok:
+                                slot_ok = True
+                                break
+                        else:
+                            last_error = dl_res.error
+                            logger.warning("%s candidate failed (%s): %s", cand["label"], slot_res, dl_res.error)
+
+                status_mgr.finish_task(task_id, success=slot_ok)
             finally:
                 if config.delete_after_upload and slot_dir.exists():
                     shutil.rmtree(slot_dir, ignore_errors=True)
@@ -594,14 +731,16 @@ async def process_no_result_request(
 ) -> dict:
     """
     Core #NoResults automation pipeline:
+    - Enforces 1-hour MongoDB TTL duplicate cache (`recent_requests`).
     - Searches BMS/OTT + all 4 movie sites.
-    - If `REQUEST_REVIEW_CHANNEL_ID` is configured, posts an interactive review card
-      with `[Set Thumbnail]`, `[Start Download]`, `[Reject]` instead of downloading blindly.
-    - Otherwise immediately runs multi-worker download & upload.
+    - Alerts Review/Log channel if nothing downloadable is found.
+    - If `REQUEST_REVIEW_CHANNEL_ID` is set, posts interactive review card
+      (photo card if auto BMS/OTT poster exists, clean text card otherwise; NO black placeholder).
     """
     dedupe_key = f"{req.query.lower()}::{req.user_id or ''}"
     mgr = status_mgr or getattr(client, "_status_manager", None) or GlobalStatusManager(client, config)
     review_mgr: ReviewRequestManager | None = getattr(client, "_review_manager", None)
+    mongo_store: BotMongoStore | None = getattr(client, "_mongo_store", None)
     req_id = req_id or f"req_{int(time.time() * 1000)}_{req.user_id or '0'}"
 
     async with _INFLIGHT_LOCK:
@@ -612,8 +751,29 @@ async def process_no_result_request(
         _INFLIGHT_KEYS.add(dedupe_key)
 
     target_chat = config.file_channel_id or (source_message.chat.id if source_message else None)
-    release_dedupe_in_finally = True
+    alert_chat = config.review_channel_id or config.log_channel_id
+    dup_cache_key = normalize_text(req.query)
+
     try:
+        if mongo_store and dup_cache_key:
+            recent = mongo_store.get_recent_request(dup_cache_key)
+            if recent:
+                logger.info("Skipping recent duplicate (<1h TTL) request for %r", req.query)
+                if alert_chat:
+                    try:
+                        await client.send_message(
+                            chat_id=alert_chat,
+                            text=(
+                                f"⏭ <b>Duplicate Request (&lt;1h):</b> <code>{html.escape(req.query)}</code>\n"
+                                f"Pehle se recent cache me hai (requested by <code>{html.escape(str(recent.get('requested_by') or 'user'))}</code>)."
+                            ),
+                            parse_mode=ParseMode.HTML,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception:
+                        pass
+                return {"status": "recent_duplicate", "query": req.query}
+
         async with mgr.process_sem:
             mgr.start_processing_request(req_id)
             logger.info("Processing #NoResults request: query=%r user_id=%s name=%s", req.query, req.user_id, req.name)
@@ -623,6 +783,14 @@ async def process_no_result_request(
         release_slots = plan["release_slots"]
         meta_map = plan["meta_map"]
 
+        if mongo_store and dup_cache_key:
+            mongo_store.set_recent_request(
+                dup_cache_key,
+                title=req.query,
+                requested_by=req.name or str(req.user_id or ""),
+                status="found" if release_slots else "not_found",
+            )
+
         if not release_slots:
             logger.info(
                 "No eligible release slots found within max_quality=%s and max_mb=%d for %r",
@@ -630,6 +798,22 @@ async def process_no_result_request(
                 config.effective_max_file_mb,
                 req.query,
             )
+            if alert_chat:
+                try:
+                    req_by = req.name or str(req.user_id or "User")
+                    await client.send_message(
+                        chat_id=alert_chat,
+                        text=(
+                            f"❌ <b>No Downloadable Links Found</b>\n"
+                            f"• <b>Request:</b> <code>{html.escape(req.query)}</code>\n"
+                            f"• <b>Requested By:</b> <code>{html.escape(str(req_by))}</code>\n"
+                            f"• <b>Max Quality Cap:</b> <code>{html.escape(config.max_quality.upper())}</code> | <code>{config.effective_max_file_mb} MB</code>"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                except Exception:
+                    pass
             return {
                 "status": "not_found",
                 "query": req.query,
@@ -646,11 +830,6 @@ async def process_no_result_request(
             short_id = review_mgr.generate_short_id(getattr(source_message, "id", None))
             auto_thumb = bms_info.get("telegram_thumb_path") or bms_info.get("saved_image_path")
             raw_img = bms_info.get("saved_image_path")
-            if not (raw_img and Path(raw_img).exists()):
-                raw_img = create_placeholder_poster(
-                    req.query,
-                    config.thumb_dir / f"placeholder_{short_id}.jpg",
-                )
             job = PendingReviewJob(
                 short_id=short_id,
                 req_id=req_id,
@@ -664,21 +843,44 @@ async def process_no_result_request(
                 qualities=plan["qualities"],
                 sites=plan["sites"],
                 thumb_path=Path(auto_thumb) if auto_thumb else None,
-                raw_image_path=Path(raw_img),
+                raw_image_path=Path(raw_img) if raw_img else None,
+                is_photo_card=False,
+                fallback_frame_seconds=2400,
             )
-            sent_card = await client.send_photo(
-                chat_id=config.review_channel_id,
-                photo=str(job.raw_image_path),
-                caption=ReviewRequestManager.build_caption(job),
-                parse_mode=ParseMode.HTML,
-                reply_markup=ReviewRequestManager.build_keyboard(job),
-            )
+            caption = ReviewRequestManager.build_caption(job)
+            markup = ReviewRequestManager.build_keyboard(job)
+            sent_card = None
+            if raw_img and Path(raw_img).exists():
+                try:
+                    sent_card = await client.send_photo(
+                        chat_id=config.review_channel_id,
+                        photo=str(raw_img),
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                    job.is_photo_card = True
+                except Exception as exc:
+                    logger.warning("Review card send_photo failed (%s); falling back to text card", exc)
+                    sent_card = None
+
+            if sent_card is None:
+                sent_card = await client.send_message(
+                    chat_id=config.review_channel_id,
+                    text=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                job.is_photo_card = False
+
             job.review_message_id = sent_card.id
             review_mgr.register(job)
             logger.info(
-                "Posted review card #%s (msg_id=%s) in review channel %s for %r",
+                "Posted review card #%s (msg_id=%s, photo=%s) in review channel %s for %r",
                 short_id,
                 sent_card.id,
+                job.is_photo_card,
                 config.review_channel_id,
                 req.query,
             )
@@ -701,18 +903,24 @@ async def process_no_result_request(
                 release_slots=release_slots,
                 meta_map=meta_map,
                 target_chat=target_chat,
+                fallback_frame_seconds=2400,
             )
     finally:
         mgr.start_processing_request(req_id)
-        if release_dedupe_in_finally:
-            async with _INFLIGHT_LOCK:
-                _INFLIGHT_KEYS.discard(dedupe_key)
+        async with _INFLIGHT_LOCK:
+            _INFLIGHT_KEYS.discard(dedupe_key)
 
 
 def register_handlers(app: Client, config: BotConfig) -> None:
     """Attach all channel listeners and commands to the cbgram Client."""
+    mongo_store = BotMongoStore(
+        uri=config.mongodb_uri,
+        db_name=config.mongo_db_name,
+        ttl_seconds=config.duplicate_cache_ttl_seconds,
+    )
     status_mgr = GlobalStatusManager(app, config)
-    review_mgr = ReviewRequestManager()
+    review_mgr = ReviewRequestManager(mongo_store=mongo_store, thumb_dir=config.thumb_dir)
+    setattr(app, "_mongo_store", mongo_store)
     setattr(app, "_status_manager", status_mgr)
     setattr(app, "_review_manager", review_mgr)
 
@@ -728,6 +936,32 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             await app.delete_messages(chat_id=chat_id, message_ids=msg_id)
         except Exception as exc:
             logger.debug("Could not delete message %s in %s: %s", msg_id, chat_id, exc)
+
+    async def _edit_review_card_safe(job: PendingReviewJob, status_note: str | None = None) -> None:
+        if not job.review_message_id:
+            return
+        caption = ReviewRequestManager.build_caption(job, status_note=status_note)
+        markup = ReviewRequestManager.build_keyboard(job)
+        try:
+            if job.is_photo_card:
+                await app.edit_message_caption(
+                    chat_id=job.review_chat_id,
+                    message_id=job.review_message_id,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            else:
+                await app.edit_message_text(
+                    chat_id=job.review_chat_id,
+                    message_id=job.review_message_id,
+                    text=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+        except Exception:
+            pass
 
     async def _run_review_job_download(job: PendingReviewJob) -> None:
         dedupe_key = f"{job.req.query.lower()}::{job.req.user_id or ''}"
@@ -749,30 +983,88 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                     target_chat=job.target_chat,
                     thumb_path=job.thumb_path,
                     thumb_getter=lambda: job.thumb_path,
+                    fallback_frame_seconds=job.fallback_frame_seconds,
                 )
             if res.get("status") == "uploaded":
-                prompt_id = review_mgr.clear_awaiting_for_job(job.short_id)
+                prompt_id = review_mgr.clear_awaiting_target("review", job.short_id)
                 await _delete_msg_safe(job.review_chat_id, prompt_id)
                 await _delete_msg_safe(job.review_chat_id, job.review_message_id)
                 review_mgr.remove(job.short_id)
                 logger.info("All files uploaded for #%s; deleted review card %s", job.short_id, job.review_message_id)
             else:
                 job.started = False
-                if job.review_message_id:
-                    try:
-                        await app.edit_message_caption(
-                            chat_id=job.review_chat_id,
-                            message_id=job.review_message_id,
-                            caption=ReviewRequestManager.build_caption(job, status_note=f"Failed: {res.get('error') or res.get('status')}"),
-                            parse_mode=ParseMode.HTML,
-                            reply_markup=ReviewRequestManager.build_keyboard(job),
-                        )
-                    except Exception:
-                        pass
+                review_mgr.persist(job)
+                await _edit_review_card_safe(job, status_note=f"Failed: {res.get('error') or res.get('status')}")
         finally:
             status_mgr.start_processing_request(job.req_id)
             async with _INFLIGHT_LOCK:
                 _INFLIGHT_KEYS.discard(dedupe_key)
+
+    async def _run_feed_instant_download(feed_doc: dict) -> None:
+        feed_id = str(feed_doc.get("_id") or feed_doc.get("feed_id") or "feed")
+        post_url = str(feed_doc.get("url") or "")
+        post_title = str(feed_doc.get("title") or post_url)
+        target_chat = config.file_channel_id
+        if not target_chat:
+            logger.error("FILE_CHANNEL_ID not configured; cannot run instant download for %s", feed_id)
+            return
+
+        req_id = f"feed_{feed_id}_{int(time.time() * 1000)}"
+        poster_query = clean_movie_title(post_title) or post_title
+        status_mgr.enqueue_request(req_id, poster_query)
+        try:
+            async with status_mgr.process_sem:
+                status_mgr.start_processing_request(req_id)
+                post_info = await asyncio.to_thread(
+                    extract_post_slots_from_url,
+                    post_url,
+                    config.effective_max_file_mb,
+                    config.max_quality,
+                    bool(os.getenv("REAL_DEBRID_API")),
+                )
+                release_slots = post_info.get("release_slots") or []
+                if not release_slots:
+                    logger.warning("Instant Download found 0 eligible links for %s", post_url)
+                    return
+
+                custom_thumb = None
+                b64 = feed_doc.get("custom_thumb_b64")
+                if b64:
+                    try:
+                        config.thumb_dir.mkdir(parents=True, exist_ok=True)
+                        raw_p = config.thumb_dir / f"feed_{feed_id}_raw.jpg"
+                        raw_p.write_bytes(base64.b64decode(b64))
+                        _, custom_thumb = await asyncio.to_thread(
+                            prepare_custom_thumbnail, raw_p, config.thumb_dir, f"feed_{feed_id}"
+                        )
+                    except Exception:
+                        custom_thumb = None
+
+                bms_info = {"found": False, "bms": {}}
+                if custom_thumb is None:
+                    bms_info = await asyncio.to_thread(
+                        fetch_bms_and_save_thumbnail,
+                        poster_query,
+                        config.thumb_dir,
+                        config.default_city,
+                    )
+
+                req = NoResultRequest(query=poster_query, name=str(feed_doc.get("site") or "Feed"), raw_text=post_url)
+                await execute_release_slots(
+                    client=app,
+                    req=req,
+                    config=config,
+                    status_mgr=status_mgr,
+                    req_id=req_id,
+                    bms_info=bms_info,
+                    release_slots=release_slots,
+                    meta_map=post_info.get("meta_map") or {},
+                    target_chat=target_chat,
+                    thumb_path=custom_thumb,
+                    fallback_frame_seconds=90,
+                )
+        finally:
+            status_mgr.start_processing_request(req_id)
 
     @app.on_callback_query(filters.regex(r"^rev:(thumb|start|reject|noop):(.+)$"))
     async def on_review_callback(client: Client, callback_query: CallbackQuery):
@@ -797,23 +1089,23 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             return
 
         if action == "thumb":
-            old_prompt_id = review_mgr.clear_awaiting_for_job(short_id)
+            old_prompt_id = review_mgr.clear_awaiting_target("review", short_id)
             await _delete_msg_safe(job.review_chat_id, old_prompt_id)
             prompt = await client.send_message(
                 chat_id=job.review_chat_id,
                 text=(
                     f"🖼 <b>Request ID</b> <code>#{html.escape(short_id)}</code> "
-                    f"(<b>{html.escape(job.req.query)}</b>) ke liye thumbnail image send karo."
+                    f"(<b>{html.escape(job.req.query)}</b>) — is msg par <b>Reply karke thumbnail image send karo</b>."
                 ),
                 parse_mode=ParseMode.HTML,
             )
             uid = getattr(getattr(callback_query, "from_user", None), "id", None)
-            review_mgr.set_awaiting_thumb(short_id, prompt_message_id=prompt.id, user_id=uid)
-            await callback_query.answer(f"Request #{short_id} ke liye thumbnail photo bhejo!")
+            review_mgr.set_awaiting_thumb("review", short_id, chat_id=job.review_chat_id, prompt_message_id=prompt.id, user_id=uid)
+            await callback_query.answer(f"Request #{short_id} ke prompt par Reply karke thumbnail bhejo!")
             return
 
         if action == "reject":
-            prompt_id = review_mgr.clear_awaiting_for_job(short_id)
+            prompt_id = review_mgr.clear_awaiting_target("review", short_id)
             await _delete_msg_safe(job.review_chat_id, prompt_id)
             await _delete_msg_safe(job.review_chat_id, job.review_message_id)
             review_mgr.remove(short_id)
@@ -825,35 +1117,69 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                 await callback_query.answer("⏳ Download already chal raha hai!")
                 return
             job.started = True
-            prompt_id = review_mgr.clear_awaiting_for_job(short_id)
+            review_mgr.persist(job)
+            prompt_id = review_mgr.clear_awaiting_target("review", short_id)
             await _delete_msg_safe(job.review_chat_id, prompt_id)
-            try:
-                await callback_query.message.edit_caption(
-                    caption=ReviewRequestManager.build_caption(job, status_note="Downloading & Uploading..."),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=ReviewRequestManager.build_keyboard(job),
-                )
-            except Exception:
-                pass
+            await _edit_review_card_safe(job, status_note="Downloading & Uploading...")
             await callback_query.answer("▶️ Download queue me start ho raha hai!")
             asyncio.create_task(_run_review_job_download(job))
             return
 
+    @app.on_callback_query(filters.regex(r"^feed:(dl|thumb|noop):(.+)$"))
+    async def on_feed_callback(client: Client, callback_query: CallbackQuery):
+        if not _is_admin_user(getattr(callback_query, "from_user", None), config):
+            await callback_query.answer("❌ Admin only action.", show_alert=True)
+            return
+
+        parts = (callback_query.data or "").split(":", 2)
+        if len(parts) != 3:
+            await callback_query.answer("Invalid action.")
+            return
+        _, action, feed_id = parts
+        feed_doc = mongo_store.get_feed_post(feed_id)
+        if not feed_doc:
+            await callback_query.answer("⚠️ Ye feed post cache me nahi mili.", show_alert=True)
+            return
+
+        if action == "thumb":
+            old_prompt_id = review_mgr.clear_awaiting_target("feed", feed_id)
+            await _delete_msg_safe(feed_doc["channel_id"], old_prompt_id)
+            prompt = await client.send_message(
+                chat_id=feed_doc["channel_id"],
+                text=(
+                    f"🖼 <b>Feed Post</b> <code>#{html.escape(feed_id)}</code> "
+                    f"(<b>{html.escape(str(feed_doc.get('title') or ''))}</b>) — "
+                    f"is msg par <b>Reply karke thumbnail image send karo</b>."
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            uid = getattr(getattr(callback_query, "from_user", None), "id", None)
+            review_mgr.set_awaiting_thumb("feed", feed_id, chat_id=feed_doc["channel_id"], prompt_message_id=prompt.id, user_id=uid)
+            await callback_query.answer(f"Feed #{feed_id} par Reply karke thumbnail photo bhejo!")
+            return
+
+        if action == "dl":
+            await callback_query.answer("⚡ Instant Download queue me start ho raha hai!")
+            asyncio.create_task(_run_feed_instant_download(feed_doc))
+            return
+
     @app.on_message((filters.channel | filters.group | filters.private) & (filters.photo | filters.document))
     async def on_review_thumbnail_upload(client: Client, message: Message):
-        if not config.review_channel_id:
+        target_info = review_mgr.resolve_awaiting_target(message)
+        if not target_info:
             return
-        is_review_chat = _matches_channel(message.chat, [config.review_channel_id])
-        if not is_review_chat and not _is_admin(message, config):
+        kind, target_id = target_info
+
+        is_known_channel = (
+            (config.review_channel_id and _matches_channel(message.chat, [config.review_channel_id]))
+            or (config.new_posts_channel_id and _matches_channel(message.chat, [config.new_posts_channel_id]))
+        )
+        if not is_known_channel and not _is_admin(message, config):
             return
         if message.document and not _is_image_document(message.document):
             return
 
-        job = review_mgr.resolve_awaiting_job_for_message(message, is_review_chat=is_review_chat)
-        if not job:
-            return
-
-        temp_dl = config.thumb_dir / f"upload_tmp_{job.short_id}_{message.id}"
+        temp_dl = config.thumb_dir / f"upload_tmp_{kind}_{target_id}_{message.id}"
         try:
             saved_dl = await client.download_media(message, file_name=str(temp_dl))
             if not saved_dl:
@@ -862,36 +1188,83 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                 prepare_custom_thumbnail,
                 Path(saved_dl),
                 config.thumb_dir,
-                job.short_id,
+                f"{kind}_{target_id}",
             )
             try:
                 Path(saved_dl).unlink(missing_ok=True)
             except Exception:
                 pass
 
-            job.raw_image_path = raw_jpg
-            job.thumb_path = tg_thumb
-            job.custom_thumb_set = True
+            if kind == "review":
+                job = review_mgr.get(target_id)
+                if not job:
+                    return
+                job.raw_image_path = raw_jpg
+                job.thumb_path = tg_thumb
+                job.custom_thumb_set = True
 
-            prompt_id = review_mgr.clear_awaiting_for_job(job.short_id)
-            await _delete_msg_safe(job.review_chat_id, prompt_id)
-            if is_review_chat:
-                await _delete_msg_safe(job.review_chat_id, message.id)
+                prompt_id = review_mgr.clear_awaiting_target("review", target_id)
+                await _delete_msg_safe(job.review_chat_id, prompt_id)
+                await _delete_msg_safe(message.chat.id, message.id)
 
-            if job.review_message_id:
-                await client.edit_message_media(
-                    chat_id=job.review_chat_id,
-                    message_id=job.review_message_id,
-                    media=InputMediaPhoto(
-                        media=str(raw_jpg),
-                        caption=ReviewRequestManager.build_caption(job),
+                caption = ReviewRequestManager.build_caption(job)
+                markup = ReviewRequestManager.build_keyboard(job)
+                if job.review_message_id and job.is_photo_card:
+                    await client.edit_message_media(
+                        chat_id=job.review_chat_id,
+                        message_id=job.review_message_id,
+                        media=InputMediaPhoto(media=str(raw_jpg), caption=caption, parse_mode=ParseMode.HTML),
+                        reply_markup=markup,
+                    )
+                else:
+                    old_msg_id = job.review_message_id
+                    new_card = await client.send_photo(
+                        chat_id=job.review_chat_id,
+                        photo=str(raw_jpg),
+                        caption=caption,
                         parse_mode=ParseMode.HTML,
-                    ),
-                    reply_markup=ReviewRequestManager.build_keyboard(job),
-                )
-            logger.info("Updated custom thumbnail for review #%s", job.short_id)
+                        reply_markup=markup,
+                    )
+                    job.review_message_id = new_card.id
+                    job.is_photo_card = True
+                    await _delete_msg_safe(job.review_chat_id, old_msg_id)
+                review_mgr.persist(job)
+                logger.info("Updated custom thumbnail for review #%s", target_id)
+
+            elif kind == "feed":
+                feed_doc = mongo_store.get_feed_post(target_id)
+                if not feed_doc:
+                    return
+                prompt_id = review_mgr.clear_awaiting_target("feed", target_id)
+                await _delete_msg_safe(feed_doc["channel_id"], prompt_id)
+                await _delete_msg_safe(message.chat.id, message.id)
+
+                feed_doc["custom_thumb_b64"] = base64.b64encode(raw_jpg.read_bytes()).decode("ascii")
+                bot_un = feed_doc.get("bot_username") or ""
+                caption, markup = _build_feed_post_card(feed_doc, bot_un, config.post_link_command)
+                if feed_doc.get("message_id") and feed_doc.get("is_photo"):
+                    await client.edit_message_media(
+                        chat_id=feed_doc["channel_id"],
+                        message_id=feed_doc["message_id"],
+                        media=InputMediaPhoto(media=str(raw_jpg), caption=caption, parse_mode=ParseMode.HTML),
+                        reply_markup=markup,
+                    )
+                else:
+                    old_id = feed_doc.get("message_id")
+                    new_msg = await client.send_photo(
+                        chat_id=feed_doc["channel_id"],
+                        photo=str(raw_jpg),
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                    feed_doc["message_id"] = new_msg.id
+                    feed_doc["is_photo"] = True
+                    await _delete_msg_safe(feed_doc["channel_id"], old_id)
+                mongo_store.save_feed_post(target_id, feed_doc)
+                logger.info("Updated custom thumbnail for feed post #%s", target_id)
         except Exception as exc:
-            logger.exception("Failed to set custom thumbnail for #%s: %s", job.short_id, exc)
+            logger.exception("Failed to set custom thumbnail for %s #%s: %s", kind, target_id, exc)
 
     @app.on_message(filters.command(["start", "help"]) & filters.private)
     async def cmd_start(client: Client, message: Message):
@@ -961,11 +1334,13 @@ def register_handlers(app: Client, config: BotConfig) -> None:
         log_ch = str(config.log_channel_id) if config.log_channel_id else "Same as File Channel"
         rev_ch = str(config.review_channel_id) if config.review_channel_id else "Off (Direct Auto)"
         feed_ch = str(config.new_posts_channel_id) if config.new_posts_channel_id else "Off"
+        mongo_state = f"Connected ✅ (TTL {config.duplicate_cache_ttl_seconds}s)" if mongo_store.enabled else "Off (Local JSON)"
         text = (
             "<b>🤖 Bot Status</b>\n"
             f"• <b>No Result Channel(s):</b> <code>{html.escape(no_res_ch)}</code>\n"
             f"• <b>Review Channel:</b> <code>{html.escape(rev_ch)}</code>\n"
             f"• <b>New Posts Feed Channel:</b> <code>{html.escape(feed_ch)}</code>\n"
+            f"• <b>MongoDB Persistence:</b> <code>{html.escape(mongo_state)}</code>\n"
             f"• <b>File Channel:</b> <code>{html.escape(file_ch)}</code>\n"
             f"• <b>Log Dashboard Channel:</b> <code>{html.escape(log_ch)}</code>\n"
             f"• <b>Workers (Proc/DL/UL):</b> <code>{config.process_workers} / {config.download_workers} / {config.upload_workers}</code>\n"
@@ -1177,48 +1552,52 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                 raw_text=target_url,
             )
             req_id = f"dl_{message.id}_{int(time.time() * 1000)}"
-            langs_txt = ", ".join(post_info.get("languages") or []) or "Multi"
-            quals_txt = ", ".join(post_info.get("qualities") or []) or "Auto"
-            await status_msg.edit_text(
-                f"✅ <b>{html.escape(post_title)}</b>\n"
-                f"• <b>Site:</b> <code>{html.escape(str(post_info.get('site') or 'Site'))}</code>\n"
-                f"• <b>Languages:</b> <code>{html.escape(langs_txt)}</code>\n"
-                f"• <b>Qualities:</b> <code>{html.escape(quals_txt)}</code> ({len(release_slots)} files queued)\n"
-                f"⏳ Download & upload start ho raha hai...",
-                parse_mode=ParseMode.HTML,
+            short_id = review_mgr.generate_short_id(message.id)
+            auto_thumb = bms_info.get("telegram_thumb_path") or bms_info.get("saved_image_path")
+            raw_img = bms_info.get("saved_image_path")
+            job = PendingReviewJob(
+                short_id=short_id,
+                req_id=req_id,
+                req=req,
+                target_chat=target_chat,
+                review_chat_id=message.chat.id,
+                bms_info=bms_info,
+                meta_map=post_info.get("meta_map") or {},
+                release_slots=release_slots,
+                languages=post_info.get("languages") or ["Multi"],
+                qualities=post_info.get("qualities") or ["Auto"],
+                sites=[str(post_info.get("site") or "Site")],
+                thumb_path=Path(auto_thumb) if auto_thumb else None,
+                raw_image_path=Path(raw_img) if raw_img else None,
+                is_photo_card=False,
+                fallback_frame_seconds=90,
             )
-
-            async def _run_post_dl():
-                status_mgr.enqueue_request(req_id, poster_query)
+            caption = ReviewRequestManager.build_caption(job)
+            markup = ReviewRequestManager.build_keyboard(job)
+            await _delete_msg_safe(message.chat.id, status_msg.id)
+            sent_card = None
+            if raw_img and Path(raw_img).exists():
                 try:
-                    async with status_mgr.process_sem:
-                        status_mgr.start_processing_request(req_id)
-                        res = await execute_release_slots(
-                            client=client,
-                            req=req,
-                            config=config,
-                            status_mgr=status_mgr,
-                            req_id=req_id,
-                            bms_info=bms_info,
-                            release_slots=release_slots,
-                            meta_map=post_info.get("meta_map") or {},
-                            target_chat=target_chat,
-                        )
-                    if res.get("status") == "uploaded":
-                        await status_msg.edit_text(
-                            f"✅ <b>Completed:</b> <code>{html.escape(poster_query)}</code>\n"
-                            f"Uploaded <b>{len(res.get('uploaded_message_ids') or [])}</b> file(s) to <code>{target_chat}</code>.",
-                            parse_mode=ParseMode.HTML,
-                        )
-                    else:
-                        await status_msg.edit_text(
-                            f"❌ Download failed: <code>{html.escape(str(res.get('error') or res.get('status')))}</code>",
-                            parse_mode=ParseMode.HTML,
-                        )
-                finally:
-                    status_mgr.start_processing_request(req_id)
+                    sent_card = await message.reply_photo(
+                        photo=str(raw_img),
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                    job.is_photo_card = True
+                except Exception:
+                    sent_card = None
+            if sent_card is None:
+                sent_card = await message.reply_text(
+                    caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                job.is_photo_card = False
 
-            asyncio.create_task(_run_post_dl())
+            job.review_message_id = sent_card.id
+            review_mgr.register(job)
             return
 
         status_msg = await message.reply_text("⬇️ Resolving & downloading via WZML-X engine...")
@@ -1240,10 +1619,29 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             await status_msg.edit_text(f"⬆️ Uploading {len(dl_res.files)} file(s) to <code>{target_chat}</code>...", parse_mode=ParseMode.HTML)
             for fpath in dl_res.files:
                 fsize = fpath.stat().st_size if fpath.exists() else 0
+                dur_sec = await asyncio.to_thread(probe_video_duration_seconds, fpath) if fpath.suffix.lower() in VIDEO_EXTENSIONS else 0
+                thumb_p = None
+                if fpath.suffix.lower() in VIDEO_EXTENSIONS:
+                    thumb_p = await asyncio.to_thread(
+                        extract_video_frame_thumbnail, fpath, job_dir / f"frame_{fpath.stem[:30]}.jpg", 90
+                    )
                 up_client = (config.premium_client or client) if (fsize > 2000 * 1024 * 1024 and config.allow_2gb_plus_upload and config.has_premium_uploader) else client
                 clean_dl_name = format_af_release_name(fpath.name)
-                caption = f"<b>🎬 {html.escape(clean_dl_name)}</b>\n<blockquote><b>📦 Size:</b> <code>{_format_size(fsize)}</code>\n<b>⚡ Backend:</b> <code>{html.escape(dl_res.backend)}</code></blockquote>"
-                await _upload_file_to_channel(up_client, target_chat, fpath, None, caption, upload_file_name=clean_dl_name)
+                dur_line = f"\n<b>⏱ Duration :</b> <code>{format_duration_hhmmss(dur_sec)}</code>" if dur_sec > 0 else ""
+                caption = (
+                    f"<b>🎬 {html.escape(clean_dl_name)}</b>\n"
+                    f"<blockquote><b>📦 Size     :</b> <code>{_format_size(fsize)}</code>"
+                    f"{dur_line}\n<b>⚡ Backend  :</b> <code>{html.escape(dl_res.backend)}</code></blockquote>"
+                )
+                await _upload_file_to_channel(
+                    up_client,
+                    target_chat,
+                    fpath,
+                    thumb_p,
+                    caption,
+                    upload_file_name=clean_dl_name,
+                    duration_sec=dur_sec,
+                )
             await status_msg.edit_text(f"✅ Uploaded {len(dl_res.files)} file(s) via <code>{html.escape(dl_res.backend)}</code>.", parse_mode=ParseMode.HTML)
         finally:
             if config.delete_after_upload and job_dir.exists():
@@ -1279,57 +1677,100 @@ def register_handlers(app: Client, config: BotConfig) -> None:
         )
 
 
+def _build_feed_post_card(feed_doc: dict, bot_username: str, command_prefix: str) -> tuple[str, InlineKeyboardMarkup]:
+    feed_id = str(feed_doc.get("feed_id") or feed_doc.get("_id") or "")
+    site = str(feed_doc.get("site") or "Movie Site")
+    title = str(feed_doc.get("title") or "New Release")
+    post_url = str(feed_doc.get("url") or "")
+    thumb_done = bool(feed_doc.get("custom_thumb_b64"))
+    thumb_btn_txt = "🖼 Thumbnail ✅" if thumb_done else "🖼 Set Thumbnail"
+
+    btn_url = build_post_link_button_url(bot_username, command_prefix, post_url)
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⚡ Instant Download", callback_data=f"feed:dl:{feed_id}"),
+                InlineKeyboardButton(thumb_btn_txt, callback_data=f"feed:thumb:{feed_id}"),
+            ],
+            [InlineKeyboardButton("📥 Open in Bot", url=btn_url)],
+        ]
+    )
+    caption = (
+        f"<b>🆕 {html.escape(site)}</b>\n"
+        f"<b>🎬 {html.escape(title)}</b>\n"
+        f"<b>🆔 Feed ID:</b> <code>#{html.escape(feed_id)}</code>\n\n"
+        f"<code>{html.escape(post_url)}</code>"
+    )[:1024]
+    return caption, markup
+
+
 async def _send_new_post_to_channel(
     client: Client,
     channel_id: int | str,
     bot_username: str,
     command_prefix: str,
     post: dict,
+    mongo_store: BotMongoStore | None = None,
 ) -> None:
     site = str(post.get("site") or "Movie Site")
     title = str(post.get("title") or "New Release")
     post_url = str(post.get("url") or "")
     poster = post.get("poster")
+    feed_id = f"FP{int(time.time() * 1000) % 1000000}"
 
-    btn_url = build_post_link_button_url(bot_username, command_prefix, post_url)
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton("📥 Post Link", url=btn_url)]])
-    caption = (
-        f"<b>🆕 {html.escape(site)}</b>\n"
-        f"<b>🎬 {html.escape(title)}</b>\n\n"
-        f"<code>{html.escape(post_url)}</code>"
-    )[:1024]
+    feed_doc = {
+        "feed_id": feed_id,
+        "site": site,
+        "title": title,
+        "url": post_url,
+        "poster": poster,
+        "channel_id": channel_id,
+        "bot_username": bot_username,
+        "message_id": None,
+        "is_photo": False,
+        "custom_thumb_b64": None,
+    }
+    caption, markup = _build_feed_post_card(feed_doc, bot_username, command_prefix)
 
+    sent = None
     if isinstance(poster, str) and poster.startswith(("http://", "https://")):
         try:
-            await client.send_photo(
+            sent = await client.send_photo(
                 chat_id=channel_id,
                 photo=poster,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
                 reply_markup=markup,
             )
-            return
+            feed_doc["is_photo"] = True
         except Exception:
-            pass
+            sent = None
 
-    await client.send_message(
-        chat_id=channel_id,
-        text=caption,
-        parse_mode=ParseMode.HTML,
-        reply_markup=markup,
-        disable_web_page_preview=True,
-    )
+    if sent is None:
+        sent = await client.send_message(
+            chat_id=channel_id,
+            text=caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+        feed_doc["is_photo"] = False
+
+    feed_doc["message_id"] = getattr(sent, "id", None)
+    if mongo_store is not None:
+        mongo_store.save_feed_post(feed_id, feed_doc)
 
 
 async def run_new_posts_watcher(client: Client, config: BotConfig) -> None:
     """
-    Background loop that watches all supported sites for new posts and pushes them
-    to `NEW_POSTS_CHANNEL_ID` with a deep-link `Post Link` button (`/dl <post_url>`).
+    Background loop that watches all supported sites for new downloadable movie posts
+    and pushes them to `NEW_POSTS_CHANNEL_ID` with Instant Download + Set Thumbnail + Bot link.
     """
     if not config.new_posts_channel_id:
         return
 
-    store = SeenFeedStore(config.feed_state_file)
+    mongo_store: BotMongoStore | None = getattr(client, "_mongo_store", None)
+    store = SeenFeedStore(config.feed_state_file, mongo_store=mongo_store)
     try:
         me = await client.get_me()
         bot_username = (getattr(me, "username", None) or "").strip()
@@ -1342,10 +1783,11 @@ async def run_new_posts_watcher(client: Client, config: BotConfig) -> None:
         return
 
     logger.info(
-        "New-posts feed watcher started -> channel=%s | interval=%ds | bot=@%s",
+        "New-posts feed watcher started -> channel=%s | interval=%ds | bot=@%s | mongo=%s",
         config.new_posts_channel_id,
         config.new_posts_poll_interval,
         bot_username,
+        bool(mongo_store and mongo_store.enabled),
     )
 
     while True:
@@ -1374,6 +1816,7 @@ async def run_new_posts_watcher(client: Client, config: BotConfig) -> None:
                             bot_username,
                             config.post_link_command,
                             post,
+                            mongo_store=mongo_store,
                         )
                         await asyncio.sleep(0.8)
                     except Exception as exc:
@@ -1393,6 +1836,7 @@ async def run_new_posts_watcher(client: Client, config: BotConfig) -> None:
                             bot_username,
                             config.post_link_command,
                             post,
+                            mongo_store=mongo_store,
                         )
                         store.mark_seen([key])
                         await asyncio.sleep(0.8)
