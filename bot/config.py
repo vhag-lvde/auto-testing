@@ -85,6 +85,9 @@ class BotConfig:
     new_posts_poll_interval: int = 300
     feed_initial_post_limit: int = 2
     post_link_command: str = "/dl"
+    mongodb_uri: str | None = None
+    mongo_db_name: str = "vegamovies_bot"
+    duplicate_cache_ttl_seconds: int = 3600
 
     preferred_qualities: list[str] = field(default_factory=lambda: ["360p", "480p", "720p", "1080p"])
     max_quality: str = "1080p"
@@ -168,6 +171,9 @@ def load_config() -> BotConfig:
         new_posts_poll_interval=max(60, _parse_int(os.getenv("NEW_POSTS_POLL_INTERVAL"), 300)),
         feed_initial_post_limit=max(0, _parse_int(os.getenv("FEED_INITIAL_POST_LIMIT"), 2)),
         post_link_command=post_cmd,
+        mongodb_uri=(os.getenv("MONGODB_URI") or os.getenv("MONGO_URI") or os.getenv("DATABASE_URL") or "").strip() or None,
+        mongo_db_name=(os.getenv("MONGO_DB_NAME") or "vegamovies_bot").strip() or "vegamovies_bot",
+        duplicate_cache_ttl_seconds=max(60, _parse_int(os.getenv("DUPLICATE_CACHE_TTL_SECONDS"), 3600)),
         preferred_qualities=preferred_qualities,
         max_quality=max_quality,
         max_telegram_file_mb=_parse_int(os.getenv("MAX_TELEGRAM_FILE_MB"), 2000),
