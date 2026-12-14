@@ -14,7 +14,7 @@ import re
 import html
 import base64
 from bms_extractor import DEFAULT_CITY, fetch_bookmyshow
-from ott_poster_extractor import SUPPORTED_OTT_PLATFORMS, fetch_ott_landscape_poster
+from ott_poster_extractor import SUPPORTED_OTT_PLATFORMS, fetch_ott_landscape_poster, verify_landscape_image
 from cinevood_extractor import (
     bypass_cinevood_url,
     extract_cinevood_links,
@@ -654,23 +654,77 @@ def poster_endpoint(
     q: str = Query(..., description="Movie or series title"),
     city: str = Query(default=DEFAULT_CITY, description="BookMyShow city slug"),
 ):
-    """Priority #1: BookMyShow landscape -> Priority #2: Multi-platform OTT landscape."""
-    bms = fetch_bookmyshow(query=q, city=city, only_movies=True)
+    """
+    Checks BookMyShow AND all supported OTT platforms in parallel.
+    Priority #1: BookMyShow verified landscape image -> otherwise best OTT landscape image.
+    Returns all verified landscape posters found across platforms in `available_posters`.
+    """
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bms_fut = pool.submit(fetch_bookmyshow, query=q, city=city, only_movies=True)
+        ott_fut = pool.submit(fetch_ott_landscape_poster, q)
+        bms = bms_fut.result()
+        ott = ott_fut.result()
+
+    all_posters: list[dict] = []
+
     if bms.get("status") == "success":
-        data = bms.get("data") or {}
-        if data.get("banner_xxlarge"):
-            return {
-                "status": "success",
-                "source": "bookmyshow",
-                "platforms": ["BookMyShow"],
-                "title": data.get("title") or q,
-                "image_url": data["banner_xxlarge"],
-                "image_type": "banner_xxlarge",
-                "bms_url": data.get("url"),
-                "supported_platforms": SUPPORTED_OTT_PLATFORMS,
-            }
-    ott = fetch_ott_landscape_poster(q)
+        bms_data = bms.get("data") or {}
+        bms_banner = bms_data.get("banner_xxlarge")
+        if bms_banner:
+            verified_bms = verify_landscape_image(bms_banner)
+            if verified_bms:
+                all_posters.append(
+                    {
+                        "status": "success",
+                        "source": "bookmyshow",
+                        "provider": "BookMyShow",
+                        "platforms": ["BookMyShow"],
+                        "title": bms_data.get("title") or q,
+                        "year": None,
+                        "page_url": bms_data.get("url"),
+                        "image_url": verified_bms["url"],
+                        "image_type": "banner_xxlarge",
+                        "width": verified_bms["width"],
+                        "height": verified_bms["height"],
+                        "priority": 1,
+                    }
+                )
+
+    for ott_item in (ott.get("available_posters") or []):
+        if not any(p.get("image_url") == ott_item.get("image_url") for p in all_posters):
+            all_posters.append(ott_item)
+
+    if not all_posters:
+        return {
+            "status": "not_found",
+            "query": q,
+            "bms_status": bms.get("status"),
+            "bms_fallback_reason": bms.get("message") or bms.get("status"),
+            "available_posters": [],
+            "supported_platforms": SUPPORTED_OTT_PLATFORMS,
+        }
+
+    primary = all_posters[0]
+    all_platforms: list[str] = []
+    for item in all_posters:
+        for plat in (item.get("platforms") or []):
+            if plat and plat not in all_platforms:
+                all_platforms.append(plat)
+
     return {
-        **ott,
+        "status": "success",
+        "query": q,
+        "source": primary.get("source"),
+        "provider": primary.get("provider"),
+        "platforms": all_platforms,
+        "title": primary.get("title") or q,
+        "year": primary.get("year"),
+        "page_url": primary.get("page_url"),
+        "image_url": primary.get("image_url"),
+        "width": primary.get("width"),
+        "height": primary.get("height"),
+        "total_posters_found": len(all_posters),
+        "available_posters": all_posters,
+        "bms_fallback_reason": None if primary.get("source") == "bookmyshow" else (bms.get("message") or bms.get("status")),
         "supported_platforms": SUPPORTED_OTT_PLATFORMS,
     }
