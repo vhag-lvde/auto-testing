@@ -4,12 +4,18 @@ Searches BookMyShow, downloads the `xxlarge` poster image (with xlarge fallback)
 stores the full image locally, and prepares a Telegram-compliant thumbnail JPEG.
 """
 
+from io import BytesIO
+import logging
 import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import requests as _stdlib_requests
 from PIL import Image
+
+logger = logging.getLogger("vegamovies.media")
 
 try:
     from curl_cffi import CurlOpt
@@ -148,7 +154,16 @@ def fetch_bms_and_save_thumbnail(
         raw_path = thumb_dir / f"{slug}_{chosen_type}.jpg"
         tg_thumb_path = thumb_dir / f"{slug}_tg_thumb.jpg"
 
-        raw_path.write_bytes(raw_bytes)
+        # Always normalize to genuine Telegram-safe RGB JPEG <= 1920px so WebP/AVIF/oversized
+        # images never raise Telegram [400 IMAGE_PROCESS_FAILED].
+        try:
+            with Image.open(BytesIO(raw_bytes)) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((1920, 1920), Image.Resampling.LANCZOS)
+                rgb.save(raw_path, format="JPEG", quality=90, optimize=True)
+        except Exception:
+            raw_path.write_bytes(raw_bytes)
+
         result["found"] = True
         result["source"] = source_label
         result["platforms"] = platforms
@@ -229,3 +244,120 @@ def fetch_bms_and_save_thumbnail(
         )
 
     return result
+
+
+def probe_video_duration_seconds(video_path: Path) -> int:
+    """Return total duration of a video file in integer seconds via `ffprobe` (0 if unknown)."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin or not video_path.exists():
+        return 0
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        raw = (proc.stdout or "").strip()
+        if raw:
+            val = float(raw)
+            if val > 0:
+                return int(round(val))
+    except Exception as exc:
+        logger.debug("ffprobe failed for %s: %s", video_path.name, exc)
+    return 0
+
+
+def format_duration_hhmmss(seconds: int) -> str:
+    sec = max(0, int(seconds or 0))
+    if sec <= 0:
+        return "N/A"
+    hrs, rem = divmod(sec, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def extract_video_frame_thumbnail(
+    video_path: Path,
+    output_thumb_path: Path,
+    preferred_seconds: int = 2400,
+) -> Path | None:
+    """
+    Extract a real video frame as a Telegram-compliant JPEG thumbnail using `ffmpeg`.
+    - `preferred_seconds=2400` (40 min) for #NoResults / Review fallback when no poster found
+    - `preferred_seconds=90` (1m 30s) for `/dl` fallback when no custom thumbnail provided
+    Automatically clamps inside shorter videos/episodes so frames are never blank.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not video_path.exists():
+        return None
+
+    dur = probe_video_duration_seconds(video_path)
+    seek_sec = max(1, int(preferred_seconds))
+    if dur > 0 and seek_sec >= max(5, dur - 5):
+        if dur >= 180:
+            seek_sec = min(90, max(10, int(dur * 0.25)))
+        else:
+            seek_sec = max(1, int(dur * 0.25))
+
+    output_thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_frame = output_thumb_path.with_name(f"{output_thumb_path.stem}_raw_frame.jpg")
+    try:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                str(seek_sec),
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(raw_frame),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if not raw_frame.exists() or raw_frame.stat().st_size < 1024:
+            # Retry at 5s in case exact keyframe seek missed
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    "5",
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "2",
+                    str(raw_frame),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        if raw_frame.exists() and raw_frame.stat().st_size >= 1024:
+            _prepare_telegram_thumb(raw_frame, output_thumb_path)
+            raw_frame.unlink(missing_ok=True)
+            return output_thumb_path
+    except Exception as exc:
+        logger.debug("ffmpeg frame extraction failed for %s: %s", video_path.name, exc)
+    finally:
+        raw_frame.unlink(missing_ok=True)
+    return None
