@@ -44,6 +44,33 @@ def clean_movie_title(title: str | None) -> str:
     return normalize_text(txt)
 
 
+_SEASON_NUM_RE = re.compile(r"\b(?:season|s)\s*0*(\d{1,2})\b", re.IGNORECASE)
+_EPISODE_NUM_RE = re.compile(r"\b(?:episode|ep)\s*0*(\d{1,3})\b", re.IGNORECASE)
+
+
+def extract_season_numbers(text: str | None) -> set[int]:
+    return {int(m) for m in _SEASON_NUM_RE.findall(text or "")}
+
+
+def extract_episode_number(text: str | None) -> int | None:
+    m = _EPISODE_NUM_RE.search(text or "")
+    if m:
+        return int(m.group(1))
+    m2 = re.search(r"\bs\d{1,2}\s*e0*(\d{1,3})\b", text or "", re.IGNORECASE)
+    return int(m2.group(1)) if m2 else None
+
+
+def has_season_mismatch(query: str, title: str) -> bool:
+    """Return True when query asks for a specific Season N (e.g. 'season 1') and title is for a different Season M."""
+    q_seasons = extract_season_numbers(query)
+    if not q_seasons:
+        return False
+    t_seasons = extract_season_numbers(title)
+    if not t_seasons:
+        return False
+    return not q_seasons.intersection(t_seasons)
+
+
 def extract_query_languages(query: str | None) -> list[str]:
     q_low = (query or "").lower()
     return [lang for lang in _LANG_TOKENS if re.search(rf"\b{re.escape(lang)}\b", q_low)]
@@ -100,6 +127,9 @@ def score_title_match(query: str, title: str) -> float:
 
     # Sequel / part number guard (ignore 4-digit years): if user asked for part "2",
     # reject titles that do not contain that sequel number
+    if has_season_mismatch(query, title):
+        return 0.0
+
     sequel_digits = [tok for tok in q_tokens if tok.isdigit() and len(tok) <= 2]
     for dig in sequel_digits:
         if dig not in t_tokens and dig not in t_norm.split():
@@ -525,6 +555,8 @@ def build_release_queue(
         post_title = item.get("post_title") or ""
         q_text = item.get("quality") or ""
         meta = f"{post_title} {q_text}"
+        if has_season_mismatch(query, meta):
+            continue
         est_mb = estimate_size_mb(q_text)
         if max_file_mb > 0 and est_mb is not None and est_mb > max_file_mb:
             continue
@@ -533,6 +565,7 @@ def build_release_queue(
             continue
         src_tier, src_label = detect_source_quality(meta)
         langs = extract_languages_from_text(q_text) or extract_languages_from_text(post_title)
+        ep_num = extract_episode_number(q_text) or 0
         raw_candidates.append(
             {
                 "url": mag,
@@ -546,6 +579,7 @@ def build_release_queue(
                 "source_label": src_label,
                 "langs": langs,
                 "est_mb": est_mb,
+                "ep_num": ep_num,
                 "is_torrent": True,
                 "server_rank": 0,
                 "audio_clean": 1 if re.search(r"\b(?:org|dd\+?5\.1|true)\b", meta, re.I) else 0,
@@ -564,6 +598,8 @@ def build_release_queue(
             heading = lk.get("heading") or ""
             server = lk.get("server") or ""
             meta = f"{post_title} {heading} {server}"
+            if has_season_mismatch(query, meta):
+                continue
             est_mb = estimate_size_mb(f"{heading} {server}")
             if max_file_mb > 0 and est_mb is not None and est_mb > max_file_mb:
                 continue
@@ -575,6 +611,7 @@ def build_release_queue(
                 extract_languages_from_text(f"{heading} {server}")
                 or extract_languages_from_text(post_title)
             )
+            ep_num = extract_episode_number(f"{heading} {server}") or 0
             raw_candidates.append(
                 {
                     "url": u,
@@ -588,6 +625,7 @@ def build_release_queue(
                     "source_label": src_label,
                     "langs": langs,
                     "est_mb": est_mb,
+                    "ep_num": ep_num,
                     "is_torrent": False,
                     "server_rank": _server_rank(u, server),
                     "audio_clean": 1 if re.search(r"\b(?:org|dd\+?5\.1|true|clean)\b", meta, re.I) else 0,
@@ -608,15 +646,15 @@ def build_release_queue(
     else:
         filtered = raw_candidates
 
-    # Group by (lang_bucket, res_rank)
-    grouped: dict[tuple[str, int], list[dict]] = {}
+    # Group by (lang_bucket, res_rank, ep_num) so multi-episode post links keep all episodes
+    grouped: dict[tuple[str, int, int], list[dict]] = {}
     res_label_map: dict[int, str] = {}
     for cand in filtered:
         if req_langs:
             bucket = " + ".join(cand["langs"]) if cand["langs"] else " + ".join(req_langs)
         else:
             bucket = " + ".join(cand["langs"]) if cand["langs"] else "Default"
-        key = (bucket, cand["res_rank"])
+        key = (bucket, cand["res_rank"], int(cand.get("ep_num") or 0))
         res_label_map[cand["res_rank"]] = cand["quality"]
         grouped.setdefault(key, []).append(cand)
 
@@ -632,7 +670,7 @@ def build_release_queue(
 
     # Order language buckets cleanly
     buckets = sorted(
-        {b for b, _ in grouped.keys()},
+        {b for b, _, _ in grouped.keys()},
         key=lambda b: (
             0 if (req_langs and any(rl in b for rl in req_langs)) else 1,
             min(_LANG_PRIORITY_ORDER.get(part.strip(), 50) for part in b.split("+")),
@@ -643,9 +681,9 @@ def build_release_queue(
 
     slots: list[dict] = []
     for bucket in buckets:
-        res_ranks = sorted(rr for b, rr in grouped.keys() if b == bucket)
-        for rr in res_ranks:
-            cands = grouped[(bucket, rr)]
+        res_ep_pairs = sorted((rr, ep) for b, rr, ep in grouped.keys() if b == bucket)
+        for rr, ep in res_ep_pairs:
+            cands = grouped[(bucket, rr, ep)]
             cands.sort(key=_cand_sort_key, reverse=True)
             # Deduplicate candidate URLs preserving priority
             seen_urls = set()
@@ -659,6 +697,7 @@ def build_release_queue(
                     "lang_bucket": bucket,
                     "resolution": res_label_map.get(rr, "HD"),
                     "res_rank": rr,
+                    "episode_num": ep if ep > 0 else None,
                     "candidates": uniq_cands,
                 }
             )
