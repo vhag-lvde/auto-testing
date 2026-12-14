@@ -493,13 +493,13 @@ def extract_candidate_download_urls(bypass_result: dict) -> list[str]:
 
     _add(bypass_result.get("direct_download_url"))
     mirrors = bypass_result.get("mirrors") or {}
-    for key in ("fsl_r2", "workers", "pixeldrain", "hubcloud", "filepress", "gdtot", "sharer"):
+    for key in ("fsl_r2", "workers", "pixeldrain", "hubcloud", "gofile", "buzz", "filepress", "gdtot", "sharer"):
         _add(mirrors.get(key))
 
     for ep in bypass_result.get("episodes") or []:
         _add(ep.get("direct_download_url"))
         ep_mirrors = ep.get("mirrors") or {}
-        for key in ("fsl_r2", "workers", "pixeldrain", "hubcloud", "filepress", "gdtot", "sharer"):
+        for key in ("fsl_r2", "workers", "pixeldrain", "hubcloud", "gofile", "buzz", "filepress", "gdtot", "sharer"):
             _add(ep_mirrors.get(key))
 
     return urls
