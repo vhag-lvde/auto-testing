@@ -72,12 +72,19 @@ class BotConfig:
     no_result_channel_ids: list[int | str] = field(default_factory=list)
     file_channel_id: int | str | None = None
     log_channel_id: int | str | None = None
+    review_channel_id: int | str | None = None
+    new_posts_channel_id: int | str | None = None
     admin_ids: list[int | str] = field(default_factory=list)
 
     default_city: str = "bengaluru"
     download_dir: Path = Path("downloads")
     thumb_dir: Path = Path("downloads/thumbs")
     workdir: Path = Path("sessions")
+    feed_state_file: Path = Path("sessions/feed_seen.json")
+
+    new_posts_poll_interval: int = 300
+    feed_initial_post_limit: int = 2
+    post_link_command: str = "/dl"
 
     preferred_qualities: list[str] = field(default_factory=lambda: ["360p", "480p", "720p", "1080p"])
     max_quality: str = "1080p"
@@ -133,6 +140,13 @@ def load_config() -> BotConfig:
     premium_sess = (os.getenv("PREMIUM_SESSION_STRING") or "").strip() or None
     allow_2gb_plus = _parse_bool(os.getenv("ALLOW_2GB_PLUS_UPLOAD"), False)
 
+    feed_state_raw = (os.getenv("FEED_STATE_FILE") or "").strip()
+    feed_state_file = Path(feed_state_raw).resolve() if feed_state_raw else (workdir / "feed_seen.json")
+
+    post_cmd = (os.getenv("POST_LINK_COMMAND") or "/dl").strip() or "/dl"
+    if not post_cmd.startswith("/"):
+        post_cmd = f"/{post_cmd}"
+
     return BotConfig(
         api_id=_parse_int(os.getenv("API_ID"), 0),
         api_hash=(os.getenv("API_HASH") or "").strip(),
@@ -143,11 +157,17 @@ def load_config() -> BotConfig:
         no_result_channel_ids=_parse_chat_id_list(os.getenv("NO_RESULT_CHANNEL_ID")),
         file_channel_id=_parse_chat_id(os.getenv("FILE_CHANNEL_ID")),
         log_channel_id=_parse_chat_id(os.getenv("LOG_CHANNEL_ID")),
+        review_channel_id=_parse_chat_id(os.getenv("REQUEST_REVIEW_CHANNEL_ID") or os.getenv("REVIEW_CHANNEL_ID")),
+        new_posts_channel_id=_parse_chat_id(os.getenv("NEW_POSTS_CHANNEL_ID") or os.getenv("UPDATES_CHANNEL_ID")),
         admin_ids=_parse_chat_id_list(os.getenv("ADMIN_IDS")),
         default_city=(os.getenv("DEFAULT_CITY") or "bengaluru").strip(),
         download_dir=download_dir,
         thumb_dir=thumb_dir,
         workdir=workdir,
+        feed_state_file=feed_state_file,
+        new_posts_poll_interval=max(60, _parse_int(os.getenv("NEW_POSTS_POLL_INTERVAL"), 300)),
+        feed_initial_post_limit=max(0, _parse_int(os.getenv("FEED_INITIAL_POST_LIMIT"), 2)),
+        post_link_command=post_cmd,
         preferred_qualities=preferred_qualities,
         max_quality=max_quality,
         max_telegram_file_mb=_parse_int(os.getenv("MAX_TELEGRAM_FILE_MB"), 2000),
