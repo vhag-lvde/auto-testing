@@ -28,7 +28,9 @@ def _safe_slug(text: str, max_len: int = 60) -> str:
 
 def _download_bytes(url: str, timeout: int = 20) -> bytes:
     proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    proxy_dict = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    # Image CDNs (bmscdn, justwatch, ytimg) usually succeed directly without burning proxy quota.
+    proxy_attempts = [None, proxy_dict] if proxy_dict else [None]
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -36,26 +38,36 @@ def _download_bytes(url: str, timeout: int = 20) -> bytes:
         ),
         "Referer": "https://in.bookmyshow.com/",
     }
-    if _cffi_requests is not None:
-        session = _cffi_requests.Session(impersonate="chrome")
+    last_exc = None
+    for proxies in proxy_attempts:
         try:
-            if CurlOpt is not None:
+            if _cffi_requests is not None:
+                session = _cffi_requests.Session(impersonate="chrome")
                 try:
-                    session.curl.setopt(CurlOpt.IPRESOLVE, 1)
-                    session.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
-                except Exception:
-                    pass
-            if proxies:
-                session.proxies = proxies
-            resp = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+                    if CurlOpt is not None:
+                        try:
+                            session.curl.setopt(CurlOpt.IPRESOLVE, 1)
+                            session.curl.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1,8.8.8.8")
+                        except Exception:
+                            pass
+                    if proxies:
+                        session.proxies = proxies
+                    resp = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+                    resp.raise_for_status()
+                    return resp.content
+                finally:
+                    session.close()
+
+            resp = _stdlib_requests.get(url, headers=headers, proxies=proxies, timeout=timeout)
             resp.raise_for_status()
             return resp.content
-        finally:
-            session.close()
+        except Exception as exc:
+            last_exc = exc
+            continue
 
-    resp = _stdlib_requests.get(url, headers=headers, proxies=proxies, timeout=timeout)
-    resp.raise_for_status()
-    return resp.content
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"Failed to download image: {url}")
 
 
 def _prepare_telegram_thumb(source_path: Path, thumb_path: Path) -> Path:
@@ -177,25 +189,31 @@ def fetch_bms_and_save_thumbnail(
         except Exception:
             continue
 
-    # Priority #2: Multi-platform OTT landscape fallback (JustWatch India -> YouTube)
+    # Priority #2: Multi-platform OTT landscape fallback (Direct OTT pages, JustWatch, Plex; NO trailers)
     ott_res = fetch_ott_landscape_poster(query)
     result["ott"] = ott_res
-    if ott_res.get("status") == "success" and ott_res.get("image_url"):
+    ott_candidates = ott_res.get("available_posters") or (
+        [ott_res] if ott_res.get("status") == "success" and ott_res.get("image_url") else []
+    )
+    for cand in ott_candidates:
+        cand_url = cand.get("image_url")
+        if not cand_url:
+            continue
         try:
-            raw_bytes = _download_bytes(ott_res["image_url"])
+            raw_bytes = _download_bytes(cand_url)
             is_land, _, _ = _inspect_image(raw_bytes)
             if is_land:
                 return _save_result(
                     raw_bytes=raw_bytes,
-                    source_label=ott_res.get("source") or "ott",
-                    chosen_url=ott_res["image_url"],
+                    source_label=cand.get("source") or ott_res.get("source") or "ott",
+                    chosen_url=cand_url,
                     chosen_type="ott_landscape",
-                    title=ott_res.get("title") or query,
-                    platforms=ott_res.get("platforms") or [],
+                    title=cand.get("title") or ott_res.get("title") or query,
+                    platforms=ott_res.get("platforms") or cand.get("platforms") or [],
                     is_landscape=True,
                 )
         except Exception:
-            pass
+            continue
 
     # Final fallback: BMS portrait poster if no landscape image exists anywhere
     if portrait_backup is not None:
