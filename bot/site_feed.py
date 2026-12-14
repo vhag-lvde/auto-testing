@@ -26,11 +26,37 @@ from search_utils import build_release_queue, extract_languages_from_text
 logger = logging.getLogger("vegamovies.site_feed")
 
 
-class SeenFeedStore:
-    """Thread-safe JSON persistence for already-announced site post URLs."""
+_NON_MOVIE_BLOG_RE = re.compile(
+    r"\b(?:top\s+\d+|make\s+sure\s+to\s+watch|movies?\s+before|explained|ending\s+explained|"
+    r"box\s+office|collection\s+day|review|upcoming\s+movies|trailer\s+review|teaser\s+review)\b",
+    re.IGNORECASE,
+)
 
-    def __init__(self, path: Path):
+_MOVIE_RELEASE_HINT_RE = re.compile(
+    r"(?:480p|720p|1080p|2160p|\b4k\b|web-?dl|webdl|web-?rip|hdrip|bluray|brrip|bdrip|"
+    r"hdtc|hdts|dvdrip|x264|x265|hevc|season\s*\d+|s\d{1,2}|episode|/download-|/forums/topic/)",
+    re.IGNORECASE,
+)
+
+
+def is_downloadable_movie_post(post: dict) -> bool:
+    """Filter out non-movie editorial/listicle blog articles (e.g., 'Top 10 movies to watch...')."""
+    title = (post.get("title") or "").strip()
+    url = (post.get("url") or "").strip()
+    blob = f"{title} {url}"
+    if _NON_MOVIE_BLOG_RE.search(title) and not re.search(
+        r"\b(?:480p|720p|1080p|2160p|web-?dl|web-?rip|hdrip|bluray|hdtc|dvdrip)\b", title, re.IGNORECASE
+    ):
+        return False
+    return bool(_MOVIE_RELEASE_HINT_RE.search(blob))
+
+
+class SeenFeedStore:
+    """MongoDB + JSON persistence for already-announced site post URLs."""
+
+    def __init__(self, path: Path, mongo_store=None):
         self.path = path
+        self.mongo_store = mongo_store
         self._data: dict[str, list[str]] = {"seen": []}
         self._load()
 
@@ -46,7 +72,6 @@ class SeenFeedStore:
     def _save(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            # Keep last 2000 keys so file stays compact forever
             if len(self._data["seen"]) > 2000:
                 self._data["seen"] = self._data["seen"][-2000:]
             self.path.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
@@ -55,21 +80,32 @@ class SeenFeedStore:
 
     @property
     def is_initialized(self) -> bool:
+        if self.mongo_store and self.mongo_store.is_seen_initialized():
+            return True
         return bool(self._data["seen"])
 
     def contains(self, key: str) -> bool:
-        return key in self._data["seen"]
+        if key in self._data["seen"]:
+            return True
+        if self.mongo_store and self.mongo_store.has_seen_feed(key):
+            self._data["seen"].append(key)
+            return True
+        return False
 
     def mark_seen(self, keys: list[str]) -> None:
         changed = False
         existing = set(self._data["seen"])
+        new_keys: list[str] = []
         for k in keys:
             if k and k not in existing:
                 self._data["seen"].append(k)
                 existing.add(k)
+                new_keys.append(k)
                 changed = True
         if changed:
             self._save()
+        if new_keys and self.mongo_store:
+            self.mongo_store.mark_seen_feed_bulk(new_keys)
 
 
 def _normalize_post_key(url: str) -> str:
@@ -264,7 +300,7 @@ def _fetch_hdhub4u_latest(limit: int = 10) -> list[dict]:
 
 
 def fetch_latest_site_posts(limit_per_site: int = 8) -> list[dict]:
-    """Fetch latest posts across 1TamilMV, CineVood, VegaMovies, and HDHub4u concurrently."""
+    """Fetch latest downloadable movie/series posts across 1TamilMV, CineVood, VegaMovies, and HDHub4u."""
     results: list[dict] = []
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [
@@ -275,7 +311,9 @@ def fetch_latest_site_posts(limit_per_site: int = 8) -> list[dict]:
         ]
         for fut in futs:
             try:
-                results.extend(fut.result() or [])
+                for post in (fut.result() or []):
+                    if is_downloadable_movie_post(post):
+                        results.append(post)
             except Exception as exc:
                 logger.debug("Site feed worker error: %s", exc)
     return results
