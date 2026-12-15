@@ -41,13 +41,20 @@ def _open_seedr_client():
     user = (os.getenv("SEEDR_USER") or "").strip()
     password = (os.getenv("SEEDR_PASS") or "").strip()
     proxy_url = (os.getenv("PROXY_URL") or "").strip() or None
-    proxies = {"http://": proxy_url, "https://": proxy_url} if proxy_url else None
 
-    if user and password:
-        return Seedr.from_password(user, password, timeout=30.0, proxy=proxies)
-    if refresh_tok:
-        return Seedr.from_refresh_token(refresh_tok, timeout=30.0, proxy=proxies)
-    raise RuntimeError("SEEDR_USER/SEEDR_PASS or SEEDR_REFRESH_TOKEN not configured.")
+    def _connect(px: str | None):
+        if user and password:
+            return Seedr.from_password(user, password, timeout=30.0, proxy=px)
+        if refresh_tok:
+            return Seedr.from_refresh_token(refresh_tok, timeout=30.0, proxy=px)
+        raise RuntimeError("SEEDR_USER/SEEDR_PASS or SEEDR_REFRESH_TOKEN not configured.")
+
+    if proxy_url:
+        try:
+            return _connect(proxy_url)
+        except Exception as exc:
+            logger.debug("Seedr proxy connect failed (%s); falling back to direct connection.", exc)
+    return _connect(None)
 
 
 def _cleanup_all_cloud_items(client) -> None:
@@ -95,7 +102,11 @@ def _collect_seedr_files_recursive(client, folder_id: str = "0", _depth: int = 0
     return out
 
 
-def _seedr_stage_magnet_sync(magnet_uri: str, max_file_mb: int = 2000) -> tuple[list[tuple[str, str, int]], str | None]:
+def _seedr_stage_magnet_sync(
+    magnet_uri: str,
+    max_file_mb: int = 2000,
+    cancel_event=None,
+) -> tuple[list[tuple[str, str, int]], str | None]:
     """
     Add `magnet_uri` to Seedr.cc, wait up to `SEEDR_WAIT_SECONDS` for cloud download completion,
     and return `(download_items, error_msg)` where `download_items` is `[(direct_url, filename, size_bytes)]`.
@@ -122,6 +133,9 @@ def _seedr_stage_magnet_sync(magnet_uri: str, max_file_mb: int = 2000) -> tuple[
         ready_files: list[dict] = []
 
         while elapsed <= wait_limit:
+            if cancel_event is not None and cancel_event.is_set():
+                _cleanup_all_cloud_items(client)
+                return [], "Cancelled by user."
             root = client.list_contents("0")
             torrents = getattr(root, "torrents", None) or []
             active_match = None
@@ -205,14 +219,14 @@ def cleanup_seedr_cloud_sync() -> None:
         pass
 
 
-async def seedr_fetch_direct_urls(magnet_uri: str, max_file_mb: int = 2000):
+async def seedr_fetch_direct_urls(magnet_uri: str, max_file_mb: int = 2000, cancel_event=None):
     """
     Async context helper / runner that acquires `_SEEDR_LOCK` so only one torrent uses
     the 2GB Seedr cloud account at a time. Returns `(lock, direct_items, err_msg)`.
     """
     await _SEEDR_LOCK.acquire()
     try:
-        items, err = await asyncio.to_thread(_seedr_stage_magnet_sync, magnet_uri, max_file_mb)
+        items, err = await asyncio.to_thread(_seedr_stage_magnet_sync, magnet_uri, max_file_mb, cancel_event)
         if not items:
             _SEEDR_LOCK.release()
             return None, [], err
