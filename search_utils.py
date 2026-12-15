@@ -328,6 +328,26 @@ def detect_resolution_info(text: str | None) -> tuple[int, str]:
     return (3, "HD")
 
 
+def infer_resolution_info(
+    text: str | None,
+    est_mb: float | None = None,
+    is_episode: bool = False,
+) -> tuple[int, str]:
+    """
+    Detect resolution `(order_rank, label)` and split untagged movie releases
+    (like `1TamilMV` `700MB` / `400MB` / `250MB` x264) into `480p` / `360p` slots by size:
+    - `<= 450 MB` -> `(1, "360p")`
+    - `<= 850 MB` -> `(2, "480p")`
+    """
+    rank, label = detect_resolution_info(text)
+    if label == "HD" and est_mb is not None and not is_episode:
+        if est_mb <= 450:
+            return (1, "360p")
+        if est_mb <= 850:
+            return (2, "480p")
+    return (rank, label)
+
+
 def max_quality_to_rank(max_quality: str | None) -> int:
     q = (max_quality or "1080p").strip().lower()
     if q in {"360p", "360"}:
@@ -574,12 +594,12 @@ def build_release_queue(
         est_mb = estimate_size_mb(q_text)
         if max_file_mb > 0 and est_mb is not None and est_mb > max_file_mb:
             continue
-        res_rank, res_label = detect_resolution_info(q_text or post_title)
+        ep_num = extract_episode_number(q_text) or 0
+        res_rank, res_label = infer_resolution_info(q_text or post_title, est_mb=est_mb, is_episode=bool(ep_num))
         if res_rank > max_res_rank:
             continue
         src_tier, src_label = detect_source_quality(meta)
         langs = extract_languages_from_text(q_text) or extract_languages_from_text(post_title)
-        ep_num = extract_episode_number(q_text) or 0
         raw_candidates.append(
             {
                 "url": mag,
@@ -617,7 +637,12 @@ def build_release_queue(
             est_mb = estimate_size_mb(f"{heading} {server}")
             if max_file_mb > 0 and est_mb is not None and est_mb > max_file_mb:
                 continue
-            res_rank, res_label = detect_resolution_info(f"{lk.get('quality') or ''} {heading} {server}")
+            ep_num = extract_episode_number(f"{heading} {server}") or 0
+            res_rank, res_label = infer_resolution_info(
+                f"{lk.get('quality') or ''} {heading} {server}",
+                est_mb=est_mb,
+                is_episode=bool(ep_num),
+            )
             if res_rank > max_res_rank:
                 continue
             src_tier, src_label = detect_source_quality(f"{heading} {server} {post_title}")
@@ -625,7 +650,6 @@ def build_release_queue(
                 extract_languages_from_text(f"{heading} {server}")
                 or extract_languages_from_text(post_title)
             )
-            ep_num = extract_episode_number(f"{heading} {server}") or 0
             raw_candidates.append(
                 {
                     "url": u,
@@ -669,7 +693,8 @@ def build_release_queue(
         else:
             bucket = " + ".join(cand["langs"]) if cand["langs"] else "Default"
         key = (bucket, cand["res_rank"], int(cand.get("ep_num") or 0))
-        res_label_map[cand["res_rank"]] = cand["quality"]
+        if cand["res_rank"] not in res_label_map or cand["quality"] != "HD":
+            res_label_map[cand["res_rank"]] = cand["quality"]
         grouped.setdefault(key, []).append(cand)
 
     def _cand_sort_key(c: dict) -> tuple:
