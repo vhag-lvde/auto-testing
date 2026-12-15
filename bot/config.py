@@ -100,6 +100,8 @@ class BotConfig:
     extra_session_strings: list[str] = field(default_factory=list)
     upload_clients: list[object] = field(default_factory=list, repr=False)
     premium_clients: list[object] = field(default_factory=list, repr=False)
+    premium_session_failed: bool = False
+    clients_initialized: bool = False
     process_workers: int = 2
     download_workers: int = 2
     upload_workers: int = 3
@@ -115,8 +117,17 @@ class BotConfig:
         return bool(self.api_id and self.api_hash and (self.bot_token or self.session_string))
 
     @property
+    def has_live_premium_client(self) -> bool:
+        return bool(self.premium_clients or self.premium_client or (self.session_string and not self.bot_token))
+
+    @property
     def has_premium_uploader(self) -> bool:
-        return bool(self.premium_clients or self.premium_client or self.premium_session_string or self.session_string)
+        if self.clients_initialized:
+            return self.has_live_premium_client
+        return bool(
+            self.has_live_premium_client
+            or (self.premium_session_string and not self.premium_session_failed)
+        )
 
     @property
     def effective_max_file_mb(self) -> int:
