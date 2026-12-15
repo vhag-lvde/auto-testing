@@ -53,6 +53,7 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
                     except Exception as exc:
                         logger.warning("Failed to start PREMIUM_SESSION_STRING client: %s", exc)
                         config.premium_client = None
+                        config.premium_session_failed = True
 
             extra_bots, extra_sess = create_extra_upload_clients(config)
             for bc in extra_bots:
@@ -82,6 +83,7 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
             await bot_client.start()
             bot_started = True
             config.upload_clients.insert(0, bot_client)
+            config.clients_initialized = True
             me = await bot_client.get_me()
             logger.info(
                 "Bot connected as @%s (id=%s) | Workers: process=%d dl=%d ul=%d | Upload clients: %d bot / %d premium",
