@@ -468,35 +468,50 @@ def _emit_progress_threadsafe(
         pass
 
 
+def _default_start_stall_timeout() -> int:
+    try:
+        return max(0, int(os.getenv("DOWNLOAD_START_TIMEOUT", "35") or "35"))
+    except ValueError:
+        return 35
+
+
+def _has_active_media_bytes(output_dir: Path | None) -> bool:
+    if not output_dir or not output_dir.exists():
+        return False
+    try:
+        for p in output_dir.rglob("*"):
+            if p.is_file() and p.suffix.lower() not in {".aria2", ".torrent"}:
+                if p.stat().st_size > 4096:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 async def _run_subprocess(
     cmd_args: list[str],
     timeout: int = 3600,
     progress_cb: Callable[[dict], Any] | None = None,
+    output_dir: Path | None = None,
+    start_stall_timeout: int | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd_args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    if not progress_cb or not proc.stdout:
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return -1, "", "Download timed out."
-
-        return (
-            proc.returncode or 0,
-            stdout.decode("utf-8", errors="replace"),
-            stderr.decode("utf-8", errors="replace"),
-        )
-
+    stall_lim = _default_start_stall_timeout() if start_stall_timeout is None else max(0, int(start_stall_timeout))
     out_lines: list[str] = []
     start_ts = time.monotonic()
+    has_started = False
+    abort_reason: list[str | None] = [None]
+    abort_code: list[int] = [0]
 
     async def _read_stdout():
-        assert proc.stdout is not None
+        nonlocal has_started
+        if not proc.stdout:
+            return
         while True:
             raw_line = await proc.stdout.readline()
             if not raw_line:
@@ -518,24 +533,53 @@ async def _run_subprocess(
                 pct = float(m_prog.group(3))
                 speed_b = _parse_size_token_bytes(m_prog.group(4))
                 eta = m_prog.group(5) or ""
-                await _emit_progress_async(
-                    progress_cb,
-                    {
-                        "stage": "downloading",
-                        "backend": "aria2c",
-                        "current": cur_b,
-                        "total": tot_b,
-                        "percent": pct,
-                        "speed_bps": float(speed_b) if speed_b else None,
-                        "eta": eta,
-                    },
-                )
+                if cur_b > 0 or speed_b > 0:
+                    has_started = True
+                if progress_cb:
+                    await _emit_progress_async(
+                        progress_cb,
+                        {
+                            "stage": "downloading",
+                            "backend": "aria2c",
+                            "current": cur_b,
+                            "total": tot_b,
+                            "percent": pct,
+                            "speed_bps": float(speed_b) if speed_b else None,
+                            "eta": eta,
+                        },
+                    )
 
     async def _read_stderr():
-        assert proc.stderr is not None
+        if not proc.stderr:
+            return ""
         data = await proc.stderr.read()
         return data.decode("utf-8", errors="replace")
 
+    async def _watchdog():
+        nonlocal has_started
+        while proc.returncode is None:
+            if cancel_event is not None and cancel_event.is_set():
+                abort_code[0] = -2
+                abort_reason[0] = "Cancelled by user."
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                return
+            if not has_started and stall_lim > 0:
+                if _has_active_media_bytes(output_dir):
+                    has_started = True
+                elif (time.monotonic() - start_ts) >= stall_lim:
+                    abort_code[0] = -3
+                    abort_reason[0] = f"Download did not start within {stall_lim}s (0% stall)."
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    return
+            await asyncio.sleep(1.0)
+
+    watch_task = asyncio.create_task(_watchdog())
     try:
         _, stderr_text = await asyncio.wait_for(
             asyncio.gather(_read_stdout(), _read_stderr()),
@@ -543,9 +587,22 @@ async def _run_subprocess(
         )
         await asyncio.wait_for(proc.wait(), timeout=max(5.0, timeout - (time.monotonic() - start_ts)))
     except asyncio.TimeoutError:
-        proc.kill()
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
         await proc.wait()
         return -1, "\n".join(out_lines), "Download timed out."
+    finally:
+        if not watch_task.done():
+            watch_task.cancel()
+            try:
+                await watch_task
+            except asyncio.CancelledError:
+                pass
+
+    if abort_reason[0]:
+        return abort_code[0], "\n".join(out_lines), abort_reason[0]
 
     return proc.returncode or 0, "\n".join(out_lines), stderr_text
 
@@ -628,10 +685,18 @@ async def _download_with_aria2_cli(
     max_file_mb: int = 2000,
     timeout: int = 3600,
     progress_cb: Callable[[dict], Any] | None = None,
+    start_stall_timeout: int | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> DownloadResult:
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", resolved_url=uri, error="Cancelled by user.")
+
     aria2_bin = shutil.which("aria2c")
     if not aria2_bin:
         return DownloadResult(success=False, backend="aria2c_missing", error="aria2c binary not installed.")
+
+    stall_lim = _default_start_stall_timeout() if start_stall_timeout is None else max(0, int(start_stall_timeout))
+    is_bt = uri.startswith("magnet:") or uri.lower().endswith(".torrent")
 
     cmd_args = [
         aria2_bin,
@@ -644,14 +709,16 @@ async def _download_with_aria2_cli(
         "--check-certificate=false",
         "--content-disposition-default-utf8=true",
         "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        f"--summary-interval={3 if progress_cb else 0}",
+        f"--summary-interval={3 if (progress_cb or stall_lim > 0) else 0}",
         "--dir",
         str(output_dir),
     ]
 
-    if uri.startswith("magnet:") or uri.lower().endswith(".torrent"):
+    if is_bt:
         trackers = await asyncio.to_thread(_fetch_trackers)
         bt_stop = int(os.getenv("TORRENT_STOP_TIMEOUT", "45"))
+        if start_stall_timeout is None and bt_stop > 0:
+            stall_lim = max(stall_lim, bt_stop)
         cmd_args.extend([
             "--seed-ratio=0",
             "--seed-time=0",
@@ -670,10 +737,23 @@ async def _download_with_aria2_cli(
                 cmd_args.extend(["--header", h_line.strip()])
 
     cmd_args.append(uri)
-    code, stdout, stderr = await _run_subprocess(cmd_args, timeout=timeout, progress_cb=progress_cb)
+    code, stdout, stderr = await _run_subprocess(
+        cmd_args,
+        timeout=timeout,
+        progress_cb=progress_cb,
+        output_dir=output_dir,
+        start_stall_timeout=stall_lim,
+        cancel_event=cancel_event,
+    )
+    if code == -2:
+        return DownloadResult(success=False, backend="cancelled", resolved_url=uri, error="Cancelled by user.")
+
     files = collect_downloaded_files(output_dir, max_file_mb=max_file_mb)
     if code == 0 and files:
         return DownloadResult(success=True, files=files, backend="aria2c", resolved_url=uri)
+
+    if code == -3:
+        return DownloadResult(success=False, files=[], backend="stalled_0pct", resolved_url=uri, error=stderr or "Download stalled at 0%.")
 
     err_msg = (stderr or stdout or f"aria2c exited with code {code}").strip()[-400:]
     return DownloadResult(success=False, files=files, backend="aria2c", resolved_url=uri, error=err_msg)
@@ -701,8 +781,15 @@ def _http_stream_download_sync(
     max_file_mb: int = 2000,
     progress_cb: Callable[[dict], Any] | None = None,
     loop: asyncio.AbstractEventLoop | None = None,
+    start_stall_timeout: int | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> DownloadResult:
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", resolved_url=url, error="Cancelled by user.")
+
     output_dir.mkdir(parents=True, exist_ok=True)
+    stall_lim = _default_start_stall_timeout() if start_stall_timeout is None else max(0, int(start_stall_timeout))
+    req_timeout = min(30, stall_lim) if stall_lim > 0 else 60
     req_headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -719,7 +806,7 @@ def _http_stream_download_sync(
 
     def _stream_with(sess):
         try:
-            with sess.get(url, headers=req_headers, stream=True, timeout=60, allow_redirects=True) as resp:
+            with sess.get(url, headers=req_headers, stream=True, timeout=req_timeout, allow_redirects=True) as resp:
                 resp.raise_for_status()
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "text/html" in ctype:
@@ -736,13 +823,22 @@ def _http_stream_download_sync(
                     )
 
                 filename = _infer_filename_from_response(str(resp.url), resp.headers)
-                dest = output_dir / filename
+                dest = output_dir / filename[:180]
                 total = 0
                 start_ts = time.monotonic()
                 last_emit = 0.0
                 with open(dest, "wb") as f:
-                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    for chunk in resp.iter_content(chunk_size=256 * 1024):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return DownloadResult(success=False, backend="cancelled", resolved_url=url, error="Cancelled by user.")
                         if not chunk:
+                            if total == 0 and stall_lim > 0 and (time.monotonic() - start_ts) >= stall_lim:
+                                return DownloadResult(
+                                    success=False,
+                                    backend="stalled_0pct",
+                                    resolved_url=url,
+                                    error=f"Download did not start within {stall_lim}s (0% stall).",
+                                )
                             continue
                         total += len(chunk)
                         if max_bytes and total > max_bytes:
@@ -773,15 +869,29 @@ def _http_stream_download_sync(
             sess.close()
 
     try:
-        return _stream_with(_stdlib_requests.Session())
+        res = _stream_with(_stdlib_requests.Session())
+        if res.backend == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+            return res
+        if res.success or res.backend == "http_stream_size_limit":
+            return res
+        last_err = res.error or "http_stream failed"
     except Exception as exc:
         last_err = str(exc)
 
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", resolved_url=url, error="Cancelled by user.")
+
     if _cffi_requests is not None:
         try:
-            return _stream_with(_cffi_requests.Session(impersonate="chrome"))
+            res = _stream_with(_cffi_requests.Session(impersonate="chrome"))
+            if res.backend == "cancelled" or res.success or res.backend == "http_stream_size_limit":
+                return res
+            last_err = res.error or last_err
         except Exception as exc:
             last_err = str(exc)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return DownloadResult(success=False, backend="cancelled", resolved_url=url, error="Cancelled by user.")
 
         proxy_url = (os.getenv("PROXY_URL") or os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip()
         if proxy_url and ("403" in last_err or "timeout" in last_err.lower() or "connection" in last_err.lower()):
@@ -801,7 +911,12 @@ def _ytdlp_download_sync(
     max_file_mb: int = 2000,
     progress_cb: Callable[[dict], Any] | None = None,
     loop: asyncio.AbstractEventLoop | None = None,
+    start_stall_timeout: int | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> DownloadResult:
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", resolved_url=url, error="Cancelled by user.")
+
     if YoutubeDL is None:
         return DownloadResult(success=False, backend="yt-dlp", error="yt-dlp not installed.")
 
@@ -810,16 +925,27 @@ def _ytdlp_download_sync(
         return DownloadResult(success=False, backend="yt-dlp", resolved_url=clean_url, error="Skipped unresolved dl.php redirect wrapper.")
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    stall_lim = _default_start_stall_timeout() if start_stall_timeout is None else max(0, int(start_stall_timeout))
     last_emit = [0.0]
+    has_started = [False]
+    start_ts = time.monotonic()
 
     def _hook(d: dict):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Cancelled by user.")
+
+        cur = int(d.get("downloaded_bytes") or 0)
+        if cur > 0:
+            has_started[0] = True
+        elif not has_started[0] and stall_lim > 0 and (time.monotonic() - start_ts) >= stall_lim:
+            raise RuntimeError(f"Download did not start within {stall_lim}s (0% stall).")
+
         if not progress_cb or d.get("status") != "downloading":
             return
         now = time.monotonic()
         if now - last_emit[0] < 2.5:
             return
         last_emit[0] = now
-        cur = int(d.get("downloaded_bytes") or 0)
         tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
         pct = (cur * 100.0 / tot) if tot else 0.0
         _emit_progress_threadsafe(
@@ -837,25 +963,31 @@ def _ytdlp_download_sync(
         )
 
     opts = {
-        "outtmpl": str(output_dir / "%(title).120s [%(id)s].%(ext)s"),
+        "outtmpl": str(output_dir / "%(title).60B [%(id).24B].%(ext)s"),
+        "trim_file_name": 150,
         "format": "bestvideo+bestaudio/best",
         "merge_output_format": "mp4",
+        "socket_timeout": min(30, stall_lim) if stall_lim > 0 else 30,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "progress_hooks": [_hook] if progress_cb else [],
+        "progress_hooks": [_hook],
     }
     if max_file_mb > 0:
         opts["max_filesize"] = max_file_mb * 1024 * 1024
     try:
         with YoutubeDL(opts) as ydl:
             ydl.download([clean_url])
+        if cancel_event is not None and cancel_event.is_set():
+            return DownloadResult(success=False, backend="cancelled", resolved_url=clean_url, error="Cancelled by user.")
         files = collect_downloaded_files(output_dir, max_file_mb=max_file_mb)
         if files:
             return DownloadResult(success=True, files=files, backend="yt-dlp", resolved_url=clean_url)
         return DownloadResult(success=False, backend="yt-dlp", resolved_url=clean_url, error="yt-dlp produced no media file.")
     except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            return DownloadResult(success=False, backend="cancelled", resolved_url=clean_url, error="Cancelled by user.")
         return DownloadResult(success=False, backend="yt-dlp", resolved_url=clean_url, error=str(exc))
 
 
@@ -866,14 +998,27 @@ async def download_from_magnet(
     max_file_mb: int = 2000,
     timeout: int = 3600,
     progress_cb: Callable[[dict], Any] | None = None,
+    start_stall_timeout: int | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> DownloadResult:
-    """Download a magnet/.torrent URI using custom cmd, qBittorrent, aria2p RPC, or aria2c CLI."""
+    """Download a magnet/.torrent URI using custom cmd, Seedr, qBittorrent, aria2p RPC, or aria2c CLI."""
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", resolved_url=magnet_uri, error="Cancelled by user.")
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if downloader_cmd:
         formatted = downloader_cmd.replace("{magnet}", magnet_uri).replace("{output_dir}", str(output_dir))
         cmd_args = shlex.split(formatted)
-        code, stdout, stderr = await _run_subprocess(cmd_args, timeout=timeout)
+        code, stdout, stderr = await _run_subprocess(
+            cmd_args,
+            timeout=timeout,
+            output_dir=output_dir,
+            start_stall_timeout=start_stall_timeout,
+            cancel_event=cancel_event,
+        )
+        if code == -2:
+            return DownloadResult(success=False, backend="cancelled", resolved_url=magnet_uri, error="Cancelled by user.")
         files = collect_downloaded_files(output_dir, max_file_mb=max_file_mb)
         if code == 0 and files:
             return DownloadResult(success=True, files=files, backend="custom_cmd", resolved_url=magnet_uri)
@@ -883,6 +1028,8 @@ async def download_from_magnet(
     # Try Real-Debrid instant magnet unrestrict first if configured
     candidates = await asyncio.to_thread(resolve_download_candidates, magnet_uri)
     for cand_url, hdr in candidates:
+        if cancel_event is not None and cancel_event.is_set():
+            return DownloadResult(success=False, backend="cancelled", resolved_url=magnet_uri, error="Cancelled by user.")
         if cand_url.startswith("http"):
             res = await download_direct_url(
                 cand_url,
@@ -891,23 +1038,37 @@ async def download_from_magnet(
                 max_file_mb=max_file_mb,
                 timeout=timeout,
                 progress_cb=progress_cb,
+                start_stall_timeout=start_stall_timeout,
+                cancel_event=cancel_event,
             )
+            if res.backend == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+                return res
             if res.success:
                 return res
 
     # Try Seedr.cc cloud torrent leecher (free 2GB) if configured
     if magnet_uri.startswith("magnet:") and is_seedr_configured():
-        seedr_lock, seedr_items, seedr_err = await seedr_fetch_direct_urls(magnet_uri, max_file_mb=max_file_mb)
+        seedr_lock, seedr_items, seedr_err = await seedr_fetch_direct_urls(
+            magnet_uri,
+            max_file_mb=max_file_mb,
+            cancel_event=cancel_event,
+        )
         if seedr_lock is not None:
             try:
                 for direct_url, _, _ in seedr_items:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return DownloadResult(success=False, backend="cancelled", resolved_url=magnet_uri, error="Cancelled by user.")
                     res = await download_direct_url(
                         direct_url,
                         output_dir,
                         max_file_mb=max_file_mb,
                         timeout=timeout,
                         progress_cb=progress_cb,
+                        start_stall_timeout=start_stall_timeout,
+                        cancel_event=cancel_event,
                     )
+                    if res.backend == "cancelled":
+                        return res
                     if res.success:
                         res.backend = f"seedr+{res.backend}"
                         return res
@@ -915,7 +1076,12 @@ async def download_from_magnet(
                 await asyncio.to_thread(cleanup_seedr_cloud_sync)
                 seedr_lock.release()
         elif seedr_err:
+            if cancel_event is not None and cancel_event.is_set():
+                return DownloadResult(success=False, backend="cancelled", resolved_url=magnet_uri, error="Cancelled by user.")
             logger.warning("Seedr.cc fallback skipped for magnet: %s", seedr_err)
+
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", resolved_url=magnet_uri, error="Cancelled by user.")
 
     # Try qBittorrent if configured
     qbit_res = await _download_with_qbittorrent(magnet_uri, output_dir, max_file_mb=max_file_mb, timeout=timeout)
@@ -934,6 +1100,8 @@ async def download_from_magnet(
         max_file_mb=max_file_mb,
         timeout=timeout,
         progress_cb=progress_cb,
+        start_stall_timeout=start_stall_timeout,
+        cancel_event=cancel_event,
     )
     if aria_res.success:
         return aria_res
@@ -986,10 +1154,15 @@ async def download_direct_url(
     max_file_mb: int = 2000,
     timeout: int = 3600,
     progress_cb: Callable[[dict], Any] | None = None,
+    start_stall_timeout: int | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> DownloadResult:
     """
     Download a direct HTTP/HTTPS URL using aria2p RPC, aria2c CLI, pure Python streaming, or yt-dlp.
     """
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", resolved_url=url, error="Cancelled by user.")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     loop = asyncio.get_running_loop()
 
@@ -1017,7 +1190,11 @@ async def download_direct_url(
             max_file_mb=max_file_mb,
             timeout=timeout,
             progress_cb=progress_cb,
+            start_stall_timeout=start_stall_timeout,
+            cancel_event=cancel_event,
         )
+        if aria_res.backend == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+            return DownloadResult(success=False, backend="cancelled", resolved_url=url, error="Cancelled by user.")
         if aria_res.success:
             return aria_res
         if "size_limit" in (aria_res.backend or "") or (
@@ -1045,7 +1222,11 @@ async def download_direct_url(
         max_file_mb,
         progress_cb,
         loop,
+        start_stall_timeout,
+        cancel_event,
     )
+    if stream_res.backend == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+        return DownloadResult(success=False, backend="cancelled", resolved_url=url, error="Cancelled by user.")
     if stream_res.success:
         return stream_res
     if stream_res.backend == "http_stream_size_limit" or (
@@ -1062,7 +1243,16 @@ async def download_direct_url(
         return stream_res
 
     if YoutubeDL is not None:
-        yt_res = await asyncio.to_thread(_ytdlp_download_sync, url, output_dir, max_file_mb, progress_cb, loop)
+        yt_res = await asyncio.to_thread(
+            _ytdlp_download_sync,
+            url,
+            output_dir,
+            max_file_mb,
+            progress_cb,
+            loop,
+            start_stall_timeout,
+            cancel_event,
+        )
         if yt_res.success:
             return yt_res
         return yt_res
@@ -1172,8 +1362,13 @@ async def download_candidate_pairs(
     timeout: int = 3600,
     extract_zips: bool = True,
     progress_cb: Callable[[dict], Any] | None = None,
+    start_stall_timeout: int | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> DownloadResult:
     """Download the first succeeding mirror from a single-file/episode candidate list."""
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", error="Cancelled by user.")
+
     if not candidates:
         return DownloadResult(success=False, backend="resolver", error="No downloadable candidates.")
 
@@ -1184,6 +1379,8 @@ async def download_candidate_pairs(
     last_res = DownloadResult(success=False, error="All candidate mirrors failed.")
     res = last_res
     for cand_url, hdr in candidates:
+        if cancel_event is not None and cancel_event.is_set():
+            return DownloadResult(success=False, backend="cancelled", error="Cancelled by user.")
         if cand_url.startswith("magnet:"):
             res = await download_from_magnet(
                 cand_url,
@@ -1192,6 +1389,8 @@ async def download_candidate_pairs(
                 max_file_mb=max_file_mb,
                 timeout=timeout,
                 progress_cb=progress_cb,
+                start_stall_timeout=start_stall_timeout,
+                cancel_event=cancel_event,
             )
         else:
             res = await download_direct_url(
@@ -1201,7 +1400,11 @@ async def download_candidate_pairs(
                 max_file_mb=max_file_mb,
                 timeout=timeout,
                 progress_cb=progress_cb,
+                start_stall_timeout=start_stall_timeout,
+                cancel_event=cancel_event,
             )
+        if res.backend == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+            return res
         if res.success and res.files:
             break
         last_res = res
@@ -1219,12 +1422,17 @@ async def download_any(
     timeout: int = 3600,
     extract_zips: bool = True,
     progress_cb: Callable[[dict], Any] | None = None,
+    start_stall_timeout: int | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> DownloadResult:
     """
     Universal WZML-X + NexDrive entrypoint:
     Accepts magnet, .torrent, NexDrive/VCloud/HubCloud/FastDL (single movie OR multi-episode series!),
     WZML-X hosters, direct HTTP/HTTPS, or yt-dlp links.
     """
+    if cancel_event is not None and cancel_event.is_set():
+        return DownloadResult(success=False, backend="cancelled", error="Cancelled by user.")
+
     target = (source_url or "").strip()
     if not target:
         return DownloadResult(success=False, error="Empty source URL.")
@@ -1237,6 +1445,8 @@ async def download_any(
             max_file_mb=max_file_mb,
             timeout=timeout,
             progress_cb=progress_cb,
+            start_stall_timeout=start_stall_timeout,
+            cancel_event=cancel_event,
         )
         if res.success and res.files and extract_zips:
             res.files = await asyncio.to_thread(extract_zip_videos, res.files, output_dir, max_file_mb)
@@ -1251,6 +1461,9 @@ async def download_any(
     multi_ep = len(groups) > 1
 
     for idx, grp in enumerate(groups, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            last_res = DownloadResult(success=False, backend="cancelled", error="Cancelled by user.")
+            break
         ep_dir = (output_dir / f"ep_{idx:02d}") if multi_ep else output_dir
         cands = grp.get("candidates")
         if cands is None:
@@ -1263,8 +1476,12 @@ async def download_any(
             timeout=timeout,
             extract_zips=extract_zips,
             progress_cb=progress_cb,
+            start_stall_timeout=start_stall_timeout,
+            cancel_event=cancel_event,
         )
         last_res = ep_res
+        if ep_res.backend == "cancelled":
+            break
         if ep_res.success and ep_res.files:
             all_files.extend(ep_res.files)
         elif multi_ep:
