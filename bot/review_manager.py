@@ -39,6 +39,7 @@ class PendingReviewJob:
     languages: list[str]
     qualities: list[str]
     sites: list[str]
+    source_titles: dict[str, str] = field(default_factory=dict)
     thumb_path: Path | None = None
     raw_image_path: Path | None = None
     review_message_id: int | None = None
@@ -102,6 +103,7 @@ class ReviewRequestManager:
             "languages": job.languages,
             "qualities": job.qualities,
             "sites": job.sites,
+            "source_titles": job.source_titles,
             "review_message_id": job.review_message_id,
             "is_photo_card": job.is_photo_card,
             "custom_thumb_set": job.custom_thumb_set,
@@ -142,6 +144,7 @@ class ReviewRequestManager:
                 languages=doc.get("languages") or [],
                 qualities=doc.get("qualities") or [],
                 sites=doc.get("sites") or [],
+                source_titles=doc.get("source_titles") or {},
                 thumb_path=thumb_path,
                 raw_image_path=raw_path,
                 review_message_id=doc.get("review_message_id"),
@@ -270,6 +273,16 @@ class ReviewRequestManager:
             f"<b>🌐 Sources   :</b> <code>{html.escape(sites_txt)}</code>",
             f"<b>🖼 Thumbnail :</b> <code>{html.escape(thumb_line)}</code></blockquote>",
         ]
+        if job.source_titles:
+            title_lines = []
+            for site_lbl, post_t in list(job.source_titles.items())[:4]:
+                clean_t = str(post_t or "").strip()
+                if len(clean_t) > 72:
+                    clean_t = clean_t[:69] + "..."
+                title_lines.append(f"• <b>{html.escape(str(site_lbl))}:</b> <code>{html.escape(clean_t)}</code>")
+            if title_lines:
+                lines.append("")
+                lines.append("<b>📑 Matched Titles:</b>\n<blockquote>" + "\n".join(title_lines) + "</blockquote>")
         if status_note:
             lines.append(f"\n<b>⏳ Status:</b> <code>{html.escape(status_note)}</code>")
         return "\n".join(lines)[:1024]
