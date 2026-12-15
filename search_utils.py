@@ -52,11 +52,18 @@ def extract_season_numbers(text: str | None) -> set[int]:
     return {int(m) for m in _SEASON_NUM_RE.findall(text or "")}
 
 
+_EP_RANGE_RE = re.compile(r"\b(?:episode|ep|e)\s*0*\d{1,3}\s*(?:-|to|–|&)\s*0*\d{1,3}\b", re.IGNORECASE)
+
+
 def extract_episode_number(text: str | None) -> int | None:
-    m = _EPISODE_NUM_RE.search(text or "")
+    txt = text or ""
+    if _EP_RANGE_RE.search(txt):
+        # Multi-episode season packs like 'Episode 1-9' belong to slot ep_num=0, not Episode 1
+        return None
+    m = _EPISODE_NUM_RE.search(txt)
     if m:
         return int(m.group(1))
-    m2 = re.search(r"\bs\d{1,2}\s*e0*(\d{1,3})\b", text or "", re.IGNORECASE)
+    m2 = re.search(r"\bs\d{1,2}\s*e0*(\d{1,3})\b", txt, re.IGNORECASE)
     return int(m2.group(1)) if m2 else None
 
 
@@ -81,7 +88,12 @@ def _match_token(qt: str, t_tokens: list[str]) -> float:
         return 1.0
     best = 0.0
     for tt in t_tokens:
-        if len(qt) >= 3 and (tt.startswith(qt) or qt.startswith(tt)):
+        if (
+            len(qt) >= 4
+            and len(tt) >= 4
+            and abs(len(qt) - len(tt)) <= 2
+            and (tt.startswith(qt) or qt.startswith(tt))
+        ):
             best = max(best, 0.9)
         ratio = SequenceMatcher(None, qt, tt).ratio()
         if ratio > best:
@@ -117,12 +129,14 @@ def score_title_match(query: str, title: str) -> float:
     # Every core alphabetical movie word group must have real overlap
     core_matched = 0
     for tok in core_alpha:
-        if _match_token(tok, t_tokens) >= 0.72:
+        if _match_token(tok, t_tokens) >= 0.82:
             core_matched += 1
 
     if core_matched == 0:
         return 0.0
-    if len(core_alpha) >= 2 and (core_matched / len(core_alpha)) < 0.5:
+    if len(core_alpha) == 2 and core_matched < 2:
+        return 0.0
+    if len(core_alpha) >= 3 and (core_matched / len(core_alpha)) < 0.66:
         return 0.0
 
     # Sequel / part number guard (ignore 4-digit years): if user asked for part "2",
@@ -680,18 +694,22 @@ def build_release_queue(
     )
 
     slots: list[dict] = []
+    seen_global_urls: set[str] = set()
     for bucket in buckets:
         res_ep_pairs = sorted((rr, ep) for b, rr, ep in grouped.keys() if b == bucket)
         for rr, ep in res_ep_pairs:
             cands = grouped[(bucket, rr, ep)]
             cands.sort(key=_cand_sort_key, reverse=True)
-            # Deduplicate candidate URLs preserving priority
             seen_urls = set()
             uniq_cands = []
             for c in cands:
-                if c["url"] not in seen_urls:
-                    seen_urls.add(c["url"])
+                u = c["url"]
+                if u not in seen_urls and u not in seen_global_urls:
+                    seen_urls.add(u)
+                    seen_global_urls.add(u)
                     uniq_cands.append(c)
+            if not uniq_cands:
+                continue
             slots.append(
                 {
                     "lang_bucket": bucket,
