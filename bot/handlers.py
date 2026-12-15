@@ -112,8 +112,11 @@ def _build_upload_naming_and_caption(
         if x
     )
 
+    file_res_rank, file_res_label = detect_resolution_info(file_path.name if file_path else "")
     _, res_label = detect_resolution_info(meta_blob)
-    if chosen_quality and chosen_quality.get("quality") in {"360p", "480p", "720p", "1080p", "2K", "4K"}:
+    if file_res_rank > 0:
+        res_label = file_res_label
+    elif chosen_quality and chosen_quality.get("quality") in {"360p", "480p", "720p", "1080p", "2K", "4K"}:
         res_label = str(chosen_quality["quality"])
     _, src_label = detect_source_quality(meta_blob)
     if not src_label and chosen_quality and chosen_quality.get("source_label"):
@@ -334,7 +337,7 @@ async def search_and_plan_request(
 
     tmv_items = [
         q_item for q_item in (tmv_res.get("qualities") or [])
-        if score_title_match(req.query, str(q_item.get("post_title") or tmv_res.get("title") or "")) >= 25.0
+        if score_title_match(req.query, str(q_item.get("post_title") or tmv_res.get("title") or "")) >= 50.0
     ]
     http_site_sources: list[tuple[str, str, list[dict]]] = []
     for label, src_key, res_obj in (
@@ -344,7 +347,7 @@ async def search_and_plan_request(
     ):
         valid_links = [
             lk for lk in (res_obj.get("links") or [])
-            if score_title_match(req.query, str(lk.get("post_title") or res_obj.get("title") or "")) >= 25.0
+            if score_title_match(req.query, str(lk.get("post_title") or res_obj.get("title") or "")) >= 50.0
         ]
         if valid_links:
             http_site_sources.append((label, src_key, valid_links))
@@ -361,6 +364,7 @@ async def search_and_plan_request(
     languages: list[str] = []
     qualities: list[str] = []
     sites: list[str] = []
+    source_titles: dict[str, str] = {}
     for slot in release_slots:
         lb = slot.get("lang_bucket")
         if lb and lb not in languages:
@@ -372,6 +376,20 @@ async def search_and_plan_request(
             lbl = cand.get("label")
             if lbl and lbl not in sites:
                 sites.append(lbl)
+            if lbl and lbl not in source_titles:
+                ptitle = str(cand.get("post_title") or "").strip()
+                if ptitle:
+                    source_titles[lbl] = ptitle
+
+    fallback_site_titles = {
+        "1TamilMV": str(tmv_res.get("title") or "").strip(),
+        "VegaMovies": str(vega_res.get("title") or "").strip(),
+        "CineVood": str(cine_res.get("title") or "").strip(),
+        "HDHub4u": str(hdhub_res.get("title") or "").strip(),
+    }
+    for lbl in sites:
+        if lbl not in source_titles and fallback_site_titles.get(lbl):
+            source_titles[lbl] = fallback_site_titles[lbl]
 
     meta_map = {
         "1tamilmv": tmv_res,
@@ -386,6 +404,7 @@ async def search_and_plan_request(
         "languages": languages,
         "qualities": qualities,
         "sites": sites,
+        "source_titles": source_titles,
     }
 
 
@@ -857,6 +876,7 @@ async def process_no_result_request(
                 languages=plan["languages"],
                 qualities=plan["qualities"],
                 sites=plan["sites"],
+                source_titles=plan.get("source_titles") or {},
                 thumb_path=Path(auto_thumb) if auto_thumb else None,
                 raw_image_path=Path(raw_img) if raw_img else None,
                 is_photo_card=False,
@@ -1582,6 +1602,11 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                 languages=post_info.get("languages") or ["Multi"],
                 qualities=post_info.get("qualities") or ["Auto"],
                 sites=[str(post_info.get("site") or "Site")],
+                source_titles=(
+                    {str(post_info.get("site") or "Site"): str(post_info.get("title") or "").strip()}
+                    if post_info.get("title")
+                    else {}
+                ),
                 thumb_path=Path(auto_thumb) if auto_thumb else None,
                 raw_image_path=Path(raw_img) if raw_img else None,
                 is_photo_card=False,
@@ -1676,6 +1701,12 @@ def register_handlers(app: Client, config: BotConfig) -> None:
         req = parse_no_result_message(text)
         if not req:
             logger.warning("Detected #NoResults tag but could not parse query from message %s", message.id)
+            return
+
+        # Ignore non-movie paragraph/news spam (e.g. >100 chars or >14 words or multi-semicolon text)
+        clean_q = req.query.strip()
+        if len(clean_q) > 100 or len(clean_q.split()) > 14 or clean_q.count(";") >= 2:
+            logger.info("Ignoring spam/non-movie #NoResults paragraph (len=%d): %r", len(clean_q), clean_q[:60])
             return
 
         req_id = f"req_{message.id}_{int(time.time() * 1000)}"
