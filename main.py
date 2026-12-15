@@ -26,6 +26,28 @@ logging.basicConfig(
 logger = logging.getLogger("vegamovies.main")
 
 
+class _ShortFloodWaitFilter(logging.Filter):
+    """Hide noisy 1-5s Pyro/cbgram upload chunk FloodWait warnings while keeping real errors."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "FloodWait on upload.SaveBigFilePart: retrying after " in msg:
+            for s in (" 1 seconds", " 2 seconds", " 3 seconds", " 4 seconds", " 5 seconds"):
+                if msg.endswith(s):
+                    return False
+        return True
+
+
+def _configure_clean_logging() -> None:
+    # Stop httpx/httpcore from flooding Koyeb logs (also prevents Seedr access_token from printing)
+    for noisy in ("httpx", "httpcore", "uvicorn.access", "pyrogram.session", "pyrogram.connection"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    logging.getLogger("pyrogram.core_transfer").addFilter(_ShortFloodWaitFilter())
+
+
+_configure_clean_logging()
+
+
 async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = True) -> None:
     bot_client = None
     bot_started = False
@@ -109,7 +131,8 @@ async def run_combined(config: BotConfig, run_api: bool = True, run_bot: bool = 
                 fastapi_app,
                 host=config.host,
                 port=config.port,
-                log_level="info",
+                log_level="warning",
+                access_log=False,
             )
             server = uvicorn.Server(uv_config)
             logger.info("Starting FastAPI server on http://%s:%s", config.host, config.port)
