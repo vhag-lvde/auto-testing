@@ -216,6 +216,34 @@ def _is_image_document(doc) -> bool:
     return mime.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp"))
 
 
+async def _await_with_cancel(coro, cancel_event: asyncio.Event | None):
+    if cancel_event is None:
+        return await coro
+    if cancel_event.is_set():
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        raise asyncio.CancelledError("Cancelled by user.")
+    task = asyncio.create_task(coro)
+    waiter = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        if waiter in done and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            raise asyncio.CancelledError("Cancelled by user.")
+        return await task
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            try:
+                await waiter
+            except asyncio.CancelledError:
+                pass
+
+
 async def _upload_file_to_channel(
     client: Client,
     chat_id: int | str,
@@ -438,6 +466,27 @@ async def execute_release_slots(
     default_thumb: Path | None = thumb_path or bms_info.get("telegram_thumb_path") or bms_info.get("saved_image_path")
 
     try:
+        if status_mgr.is_request_cancelled(req_id):
+            return {"status": "cancelled", "query": req.query}
+
+        # Pre-register all slots so pending slots appear cleanly across paginated status pages
+        slot_entries: dict[int, object] = {}
+        for idx, slot in enumerate(release_slots, start=1):
+            t_id = f"{req_id}_slot_{idx}"
+            first_c = slot["candidates"][0]
+            init_t = format_af_release_name(
+                first_c.get("post_title") or req.query,
+                fallback_langs=extract_languages_from_text(slot["lang_bucket"]),
+            )
+            slot_entries[idx] = status_mgr.register_task(
+                t_id,
+                title=init_t,
+                stage="Queued (Waiting Slot)",
+                source=f"{first_c['label']} · {slot['lang_bucket']} · {slot['resolution']}",
+                mode_tag="#Torrent » #Upload" if first_c.get("is_torrent") else "#Direct » #Upload",
+                req_id=req_id,
+            )
+
         async def _upload_files_batch(
             files: list[Path],
             cand: dict,
@@ -445,6 +494,7 @@ async def execute_release_slots(
             task_id: str,
             slot_lang: str,
             slot_res: str,
+            cancel_event: asyncio.Event | None = None,
         ) -> bool:
             nonlocal last_error
             meta_title = meta_map.get(cand["source_key"], {})
@@ -458,12 +508,14 @@ async def execute_release_slots(
             batch_ok = False
             async with status_mgr.upload_sem:
                 for file_path in files:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
                     try:
                         file_size = file_path.stat().st_size if file_path.exists() else 0
                         needs_premium = file_size > 2000 * 1024 * 1024
-                        if needs_premium and (not config.allow_2gb_plus_upload or not config.has_premium_uploader):
+                        if needs_premium and (not config.allow_2gb_plus_upload or not config.has_live_premium_client):
                             logger.warning(
-                                "Skipping %s (%s): >2000 MiB and 2GB+ Premium upload is disabled/unconfigured.",
+                                "Skipping %s (%s): >2000 MiB and no live Telegram Premium uploader is connected.",
                                 file_path.name,
                                 _format_size(file_size),
                             )
@@ -530,16 +582,23 @@ async def execute_release_slots(
                             req.query,
                         )
                         try:
-                            sent = await _upload_file_to_channel(
-                                client=upload_client,
-                                chat_id=target_chat,
-                                file_path=file_path,
-                                thumb_path=Path(active_thumb) if active_thumb else None,
-                                caption=caption,
-                                progress_cb=_ul_prog,
-                                upload_file_name=clean_file_name,
-                                duration_sec=duration_sec,
+                            sent = await _await_with_cancel(
+                                _upload_file_to_channel(
+                                    client=upload_client,
+                                    chat_id=target_chat,
+                                    file_path=file_path,
+                                    thumb_path=Path(active_thumb) if active_thumb else None,
+                                    caption=caption,
+                                    progress_cb=_ul_prog,
+                                    upload_file_name=clean_file_name,
+                                    duration_sec=duration_sec,
+                                ),
+                                cancel_event,
                             )
+                        except asyncio.CancelledError:
+                            logger.info("Upload cancelled for %s (%r)", clean_file_name, req.query)
+                            last_error = "Cancelled by user."
+                            break
                         except Exception as exc:
                             logger.exception(
                                 "Telegram upload failed for %s (chat_id=%s, size=%s): %s",
@@ -578,15 +637,22 @@ async def execute_release_slots(
             slot_lang = slot["lang_bucket"]
             slot_res = slot["resolution"]
             task_id = f"{req_id}_slot_{slot_idx}"
+            slot_entry = slot_entries.get(slot_idx)
+            slot_cancel = slot_entry.cancel_event if slot_entry is not None else asyncio.Event()
             slot_ok = False
+            ep_queued_ids: list[str] = []
 
             try:
+                if slot_cancel.is_set() or status_mgr.is_request_cancelled(req_id):
+                    slot_cancel.set()
+                    return
+
                 first_cand = slot["candidates"][0]
                 init_title = format_af_release_name(
                     first_cand.get("post_title") or req.query,
                     fallback_langs=extract_languages_from_text(slot_lang),
                 )
-                status_mgr.register_task(
+                status_mgr.update_task(
                     task_id,
                     title=init_title,
                     stage="Resolving...",
@@ -595,6 +661,11 @@ async def execute_release_slots(
                 )
 
                 for cand in slot["candidates"]:
+                    if slot_cancel.is_set() or status_mgr.is_request_cancelled(req_id):
+                        slot_cancel.set()
+                        last_error = "Cancelled by user."
+                        break
+
                     logger.info(
                         "Slot %d/%d [%s | %s | tier=%d] trying %s: %s",
                         slot_idx,
@@ -623,7 +694,32 @@ async def execute_release_slots(
 
                     if len(ep_groups) > 1:
                         ep_any_ok = False
+                        ep_entries: dict[int, object] = {}
+                        for e_idx in range(2, len(ep_groups) + 1):
+                            ep_tid = f"{task_id}_ep_{e_idx}"
+                            ep_queued_ids.append(ep_tid)
+                            ep_entries[e_idx] = status_mgr.register_task(
+                                ep_tid,
+                                title=f"{init_title} [Ep {e_idx}/{len(ep_groups)}]",
+                                stage="Queued (Episode)",
+                                source=f"{cand['label']} · {slot_res}",
+                                mode_tag="#Series » #Queue",
+                                req_id=req_id,
+                            )
+
                         for ep_idx, ep_grp in enumerate(ep_groups, start=1):
+                            ep_tid = f"{task_id}_ep_{ep_idx}"
+                            ep_entry = ep_entries.pop(ep_idx, None)
+                            if ep_tid in ep_queued_ids:
+                                status_mgr.active_tasks.pop(ep_tid, None)
+                            if slot_cancel.is_set() or status_mgr.is_request_cancelled(req_id):
+                                slot_cancel.set()
+                                last_error = "Cancelled by user."
+                                break
+                            if ep_entry is not None and ep_entry.cancel_event.is_set():
+                                logger.info("Skipping cancelled Episode %d/%d for %r", ep_idx, len(ep_groups), req.query)
+                                continue
+
                             ep_label = str(ep_grp.get("label") or f"EP{ep_idx:02d}")
                             ep_dir = slot_dir / f"ep_{ep_idx:02d}"
                             free_mb = check_free_disk_mb(ep_dir)
@@ -632,6 +728,9 @@ async def execute_release_slots(
                                 await asyncio.sleep(5)
 
                             async with status_mgr.download_sem:
+                                if slot_cancel.is_set() or status_mgr.is_request_cancelled(req_id):
+                                    slot_cancel.set()
+                                    break
                                 status_mgr.update_task(
                                     task_id,
                                     title=f"{init_title} [Ep {ep_idx}/{len(ep_groups)}]",
@@ -643,6 +742,7 @@ async def execute_release_slots(
                                     percent=0.0,
                                     speed_bps=0.0,
                                     eta="",
+                                    reset_timer=True,
                                 )
                                 cands_list = ep_grp.get("candidates")
                                 if cands_list is None:
@@ -653,8 +753,12 @@ async def execute_release_slots(
                                     downloader_cmd=config.magnet_downloader_cmd,
                                     max_file_mb=config.effective_max_file_mb,
                                     progress_cb=_dl_prog,
+                                    cancel_event=slot_cancel,
                                 )
                                 last_backend = ep_res.backend
+                                if ep_res.backend == "cancelled" or slot_cancel.is_set():
+                                    last_error = "Cancelled by user."
+                                    break
                                 if not (ep_res.success and ep_res.files):
                                     last_error = ep_res.error
                                     logger.warning("Episode %d (%s) failed: %s", ep_idx, ep_label, ep_res.error)
@@ -667,17 +771,27 @@ async def execute_release_slots(
                                 task_id=task_id,
                                 slot_lang=slot_lang,
                                 slot_res=slot_res,
+                                cancel_event=slot_cancel,
                             )
                             if config.delete_after_upload and ep_dir.exists():
                                 shutil.rmtree(ep_dir, ignore_errors=True)
                             if ep_uploaded:
                                 ep_any_ok = True
 
+                        for rem_tid in ep_queued_ids:
+                            status_mgr.active_tasks.pop(rem_tid, None)
+                        ep_queued_ids.clear()
+
+                        if slot_cancel.is_set():
+                            break
                         if ep_any_ok:
                             slot_ok = True
                             break
                     else:
                         async with status_mgr.download_sem:
+                            if slot_cancel.is_set() or status_mgr.is_request_cancelled(req_id):
+                                slot_cancel.set()
+                                break
                             status_mgr.update_task(
                                 task_id,
                                 stage="Downloading...",
@@ -688,6 +802,7 @@ async def execute_release_slots(
                                 percent=0.0,
                                 speed_bps=0.0,
                                 eta="",
+                                reset_timer=True,
                             )
                             if ep_groups and len(ep_groups) == 1:
                                 cands_list = ep_groups[0].get("candidates")
@@ -699,6 +814,7 @@ async def execute_release_slots(
                                     downloader_cmd=config.magnet_downloader_cmd,
                                     max_file_mb=config.effective_max_file_mb,
                                     progress_cb=_dl_prog,
+                                    cancel_event=slot_cancel,
                                 )
                             else:
                                 dl_res = await download_any(
@@ -707,8 +823,13 @@ async def execute_release_slots(
                                     downloader_cmd=config.magnet_downloader_cmd,
                                     max_file_mb=config.effective_max_file_mb,
                                     progress_cb=_dl_prog,
+                                    cancel_event=slot_cancel,
                                 )
                             last_backend = dl_res.backend
+
+                        if dl_res.backend == "cancelled" or slot_cancel.is_set():
+                            last_error = "Cancelled by user."
+                            break
 
                         if dl_res.success and dl_res.files:
                             batch_ok = await _upload_files_batch(
@@ -718,6 +839,7 @@ async def execute_release_slots(
                                 task_id=task_id,
                                 slot_lang=slot_lang,
                                 slot_res=slot_res,
+                                cancel_event=slot_cancel,
                             )
                             if batch_ok:
                                 slot_ok = True
@@ -726,8 +848,10 @@ async def execute_release_slots(
                             last_error = dl_res.error
                             logger.warning("%s candidate failed (%s): %s", cand["label"], slot_res, dl_res.error)
 
-                status_mgr.finish_task(task_id, success=slot_ok)
             finally:
+                for rem_tid in ep_queued_ids:
+                    status_mgr.active_tasks.pop(rem_tid, None)
+                status_mgr.finish_task(task_id, success=slot_ok)
                 if config.delete_after_upload and slot_dir.exists():
                     shutil.rmtree(slot_dir, ignore_errors=True)
 
@@ -810,6 +934,9 @@ async def process_no_result_request(
 
         async with mgr.process_sem:
             mgr.start_processing_request(req_id)
+            if mgr.is_request_cancelled(req_id):
+                logger.info("Skipping cancelled #NoResults request: query=%r", req.query)
+                return {"status": "cancelled", "query": req.query}
             logger.info("Processing #NoResults request: query=%r user_id=%s name=%s", req.query, req.user_id, req.name)
             plan = await search_and_plan_request(req=req, config=config, status_mgr=mgr, req_id=req_id)
 
@@ -941,7 +1068,7 @@ async def process_no_result_request(
                 fallback_frame_seconds=2400,
             )
     finally:
-        mgr.start_processing_request(req_id)
+        mgr.clear_request_tracking(req_id)
         async with _INFLIGHT_LOCK:
             _INFLIGHT_KEYS.discard(dedupe_key)
 
@@ -1006,20 +1133,23 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             status_mgr.enqueue_request(job.req_id, job.req.query)
             async with status_mgr.process_sem:
                 status_mgr.start_processing_request(job.req_id)
-                res = await execute_release_slots(
-                    client=app,
-                    req=job.req,
-                    config=config,
-                    status_mgr=status_mgr,
-                    req_id=job.req_id,
-                    bms_info=job.bms_info,
-                    release_slots=job.release_slots,
-                    meta_map=job.meta_map,
-                    target_chat=job.target_chat,
-                    thumb_path=job.thumb_path,
-                    thumb_getter=lambda: job.thumb_path,
-                    fallback_frame_seconds=job.fallback_frame_seconds,
-                )
+                if status_mgr.is_request_cancelled(job.req_id):
+                    res = {"status": "cancelled", "error": "Cancelled by user."}
+                else:
+                    res = await execute_release_slots(
+                        client=app,
+                        req=job.req,
+                        config=config,
+                        status_mgr=status_mgr,
+                        req_id=job.req_id,
+                        bms_info=job.bms_info,
+                        release_slots=job.release_slots,
+                        meta_map=job.meta_map,
+                        target_chat=job.target_chat,
+                        thumb_path=job.thumb_path,
+                        thumb_getter=lambda: job.thumb_path,
+                        fallback_frame_seconds=job.fallback_frame_seconds,
+                    )
             if res.get("status") == "uploaded":
                 prompt_id = review_mgr.clear_awaiting_target("review", job.short_id)
                 await _delete_msg_safe(job.review_chat_id, prompt_id)
@@ -1031,7 +1161,7 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                 review_mgr.persist(job)
                 await _edit_review_card_safe(job, status_note=f"Failed: {res.get('error') or res.get('status')}")
         finally:
-            status_mgr.start_processing_request(job.req_id)
+            status_mgr.clear_request_tracking(job.req_id)
             async with _INFLIGHT_LOCK:
                 _INFLIGHT_KEYS.discard(dedupe_key)
 
@@ -1050,6 +1180,8 @@ def register_handlers(app: Client, config: BotConfig) -> None:
         try:
             async with status_mgr.process_sem:
                 status_mgr.start_processing_request(req_id)
+                if status_mgr.is_request_cancelled(req_id):
+                    return
                 post_info = await asyncio.to_thread(
                     extract_post_slots_from_url,
                     post_url,
@@ -1099,7 +1231,31 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                     fallback_frame_seconds=90,
                 )
         finally:
-            status_mgr.start_processing_request(req_id)
+            status_mgr.clear_request_tracking(req_id)
+
+    @app.on_callback_query(filters.regex(r"^status_pg:(prev|next|refresh)$"))
+    async def on_status_pagination(client: Client, callback_query: CallbackQuery):
+        if not _is_admin_user(getattr(callback_query, "from_user", None), config):
+            await callback_query.answer("❌ Admin only action.", show_alert=True)
+            return
+
+        action = (callback_query.data or "").split(":", 1)[1]
+        page_idx = status_mgr.change_page(action)
+        text, markup = status_mgr.render_view()
+        msg = callback_query.message
+        if msg is not None:
+            try:
+                await msg.edit_text(
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+                if status_mgr._status_msg is not None and msg.id == status_mgr._status_msg.id:
+                    status_mgr._last_text = text
+                    status_mgr._last_edit_ts = time.monotonic()
+            except Exception:
+                pass
+        await callback_query.answer(f"Page {page_idx + 1}")
 
     @app.on_callback_query(filters.regex(r"^rev:(thumb|start|reject|noop):(.+)$"))
     async def on_review_callback(client: Client, callback_query: CallbackQuery):
@@ -1310,6 +1466,8 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             "<b>Commands:</b>\n"
             "• /status — Check channels, workers & clients\n"
             "• /tasks — View live multi-task queue & progress\n"
+            "• /cancel <code>&lt;id&gt;</code> (or /cancel_<code>&lt;id&gt;</code>) — Cancel running/queued task\n"
+            "• /cancelall — Cancel all active & queued tasks\n"
             "• /bms <code>movie name</code> — Search BMS & fetch xxlarge poster\n"
             "• /1tamilmv <code>movie name</code> — Search 1TamilMV magnets\n"
             "• /vega <code>movie name</code> — Search VegaMovies posts\n"
@@ -1325,7 +1483,29 @@ def register_handlers(app: Client, config: BotConfig) -> None:
     async def cmd_tasks(client: Client, message: Message):
         if not _is_admin(message, config):
             return
-        await message.reply_text(status_mgr.render_text(), parse_mode=ParseMode.HTML)
+        text, markup = status_mgr.render_view()
+        await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    @app.on_message(filters.regex(r"^/cancel(?:_([A-Za-z0-9_-]+)|(?:@\w+)?\s+([A-Za-z0-9_-]+))(?:\s|$|@)"))
+    async def cmd_cancel_id(client: Client, message: Message):
+        if not _is_admin(message, config):
+            return
+        raw_txt = (message.text or "").strip()
+        import re as _re
+        m = _re.match(r"^/cancel(?:_([A-Za-z0-9_-]+)|(?:@\w+)?\s+([A-Za-z0-9_-]+))", raw_txt, _re.IGNORECASE)
+        cid = (m.group(1) or m.group(2) or "") if m else ""
+        ok, reply_txt = status_mgr.cancel_by_id(cid)
+        await message.reply_text(reply_txt, parse_mode=ParseMode.HTML)
+
+    @app.on_message(filters.command(["cancelall", "cancel_all"]))
+    async def cmd_cancel_all(client: Client, message: Message):
+        if not _is_admin(message, config):
+            return
+        cnt = status_mgr.cancel_all()
+        await message.reply_text(
+            f"🛑 <b>Cancelled {cnt} active/queued task(s).</b>",
+            parse_mode=ParseMode.HTML,
+        )
 
     @app.on_message(filters.command(["2gb", "bigfile"]))
     async def cmd_2gb(client: Client, message: Message):
@@ -1336,9 +1516,13 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             arg = parts[1].strip().lower()
             if arg in {"on", "true", "1", "yes", "enable"}:
                 if not config.has_premium_uploader:
+                    extra_reason = (
+                        "\n\n❌ <code>PREMIUM_SESSION_STRING</code> connect nahi hua (<code>401 AUTH_KEY_UNREGISTERED</code>) — naya session generate karo."
+                        if config.premium_session_failed
+                        else "\nKoyeb env me <code>PREMIUM_SESSION_STRING</code> (ya <code>SESSION_STRING</code>) add karo, kyunki normal bot token sirf 2000 MB tak hi upload kar sakta hai."
+                    )
                     await message.reply_text(
-                        "⚠️ <b>2GB+ Upload ON karne ke liye Telegram Premium session zaroori hai!</b>\n"
-                        "Koyeb env me <code>PREMIUM_SESSION_STRING</code> (ya <code>SESSION_STRING</code>) add karo, kyunki normal bot token sirf 2000 MB tak hi upload kar sakta hai.",
+                        "⚠️ <b>2GB+ Upload ON karne ke liye live Telegram Premium session zaroori hai!</b>" + extra_reason,
                         parse_mode=ParseMode.HTML,
                     )
                     return
@@ -1350,7 +1534,14 @@ def register_handlers(app: Client, config: BotConfig) -> None:
                 return
 
         state = "ON ✅" if config.allow_2gb_plus_upload else "OFF ❌"
-        sess_state = "Connected ✅" if config.has_premium_uploader else "Not set ❌"
+        if config.has_live_premium_client:
+            sess_state = "Connected ✅"
+        elif config.premium_session_failed:
+            sess_state = "Auth Failed (Regenerate Session) ❌"
+        elif config.premium_session_string:
+            sess_state = "Configured (Offline) ⏳"
+        else:
+            sess_state = "Not set ❌"
         await message.reply_text(
             f"<b>📦 2GB+ Upload Mode:</b> <code>{state}</code>\n"
             f"<b>👤 Premium Session:</b> <code>{sess_state}</code>\n"
@@ -1659,13 +1850,19 @@ def register_handlers(app: Client, config: BotConfig) -> None:
             await status_msg.edit_text(f"⬆️ Uploading {len(dl_res.files)} file(s) to <code>{target_chat}</code>...", parse_mode=ParseMode.HTML)
             for fpath in dl_res.files:
                 fsize = fpath.stat().st_size if fpath.exists() else 0
+                if fsize > 2000 * 1024 * 1024 and (not config.allow_2gb_plus_upload or not config.has_live_premium_client):
+                    await message.reply_text(
+                        f"⚠️ Skipped <code>{html.escape(fpath.name)}</code> ({_format_size(fsize)}): >2000 MiB without live Premium session.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    continue
                 dur_sec = await asyncio.to_thread(probe_video_duration_seconds, fpath) if fpath.suffix.lower() in VIDEO_EXTENSIONS else 0
                 thumb_p = None
                 if fpath.suffix.lower() in VIDEO_EXTENSIONS:
                     thumb_p = await asyncio.to_thread(
                         extract_video_frame_thumbnail, fpath, job_dir / f"frame_{fpath.stem[:30]}.jpg", 90
                     )
-                up_client = (config.premium_client or client) if (fsize > 2000 * 1024 * 1024 and config.allow_2gb_plus_upload and config.has_premium_uploader) else client
+                up_client = (config.premium_client or client) if (fsize > 2000 * 1024 * 1024 and config.allow_2gb_plus_upload and config.has_live_premium_client) else client
                 clean_dl_name = format_af_release_name(fpath.name)
                 dur_line = f"\n<b>⏱ Duration :</b> <code>{format_duration_hhmmss(dur_sec)}</code>" if dur_sec > 0 else ""
                 caption = (
